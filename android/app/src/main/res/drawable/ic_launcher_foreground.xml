@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Document Sheet -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M37,28 L61,28 L71,38 L71,76 C71,78.2 69.2,80 67,80 L37,80 C34.8,80 33,78.2 33,76 L33,32 C33,29.8 34.8,28 37,28 Z" />
+    <!-- Folded Corner -->
+    <path
+        android:fillColor="#FFF4D7C5"
+        android:pathData="M61,28 L71,38 L63,38 C61.9,38 61,37.1 61,36 Z" />
+    <!-- Document Text Lines -->
+    <path
+        android:fillColor="#FF111114"
+        android:pathData="M41,45 L63,45 L63,48 L41,48 Z M41,53 L63,53 L63,56 L41,56 Z M41,61 L55,61 L55,64 L41,64 Z" />
+    <!-- Optical Scanner Laser Beam -->
+    <path
+        android:fillColor="#FFD4471A"
+        android:pathData="M28,53 L80,53 L80,56.5 L28,56.5 Z" />
+    <!-- Viewfinder Corner Brackets -->
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M26,34 L26,24 L36,24 M72,24 L82,24 L82,34 M82,74 L82,84 L72,84 M36,84 L26,84 L26,74" />
+</vector>

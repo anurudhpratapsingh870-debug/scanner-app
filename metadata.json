@@ -1,0 +1,6 @@
+{
+  "name": "NOVA SCAN",
+  "description": "Production-grade document scanner, perspective image processor, PDF studio, OCR intelligence, and encrypted vault.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

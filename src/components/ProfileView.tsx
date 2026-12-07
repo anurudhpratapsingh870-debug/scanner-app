@@ -1,0 +1,407 @@
+import React, { useEffect, useState } from 'react';
+import { Check, Code2, Download, Moon, Shield, Sun, WifiOff } from 'lucide-react';
+import type { DocumentRecord, FilterPreset, SubscriptionTier, UserSettings } from '../types/document';
+import { FILTER_PRESETS } from '../vision/imageProcessor';
+import { TIER_CONFIGS } from '../entitlements/entitlementManager';
+import { formatBytes } from '../storage/documentDb';
+import { triggerFileDownload } from '../pdf/pdfEngine';
+
+interface ProfileViewProps {
+  settings: UserSettings;
+  documents: DocumentRecord[];
+  vaultCount: number;
+  onUpdateSettings: (patch: Partial<UserSettings>) => void;
+}
+
+interface AndroidFileEntry {
+  path: string;
+  sizeBytes: number;
+}
+
+export const ProfileView: React.FC<ProfileViewProps> = ({
+  settings,
+  documents,
+  vaultCount,
+  onUpdateSettings,
+}) => {
+  const totalBytes = documents.reduce((sum, d) => sum + d.sizeBytes, 0);
+  const activeTier = TIER_CONFIGS[settings.subscriptionTier];
+
+  const [androidFiles, setAndroidFiles] = useState<AndroidFileEntry[]>([]);
+  const [selectedAndroidPath, setSelectedAndroidPath] = useState<string>('');
+  const [androidFileCode, setAndroidFileCode] = useState<string>('');
+  const [loadingCode, setLoadingCode] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/android/files')
+      .then((r) => r.json())
+      .then((data: { files?: AndroidFileEntry[] }) => {
+        const list = data.files ?? [];
+        setAndroidFiles(list);
+        if (list.length > 0) {
+          const defaultFile =
+            list.find((f) => f.path.endsWith('OpenCvImageProcessor.kt')) ??
+            list.find((f) => f.path.endsWith('MainActivity.kt')) ??
+            list[0];
+          setSelectedAndroidPath(defaultFile.path);
+        }
+      })
+      .catch(() => {
+        setAndroidFiles([]);
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!selectedAndroidPath) return;
+    setLoadingCode(true);
+    fetch(`/api/android/file?path=${encodeURIComponent(selectedAndroidPath)}`)
+      .then((r) => r.json())
+      .then((data: { content?: string }) => {
+        setAndroidFileCode(data.content ?? '');
+      })
+      .catch(() => setAndroidFileCode(''))
+      .finally(() => setLoadingCode(false));
+  }, [selectedAndroidPath]);
+
+  const handleExportMetadataBackup = () => {
+    const backup = {
+      exportedAt: new Date().toISOString(),
+      documentCount: documents.length,
+      documents: documents.map((d) => ({
+        id: d.id,
+        title: d.title,
+        docType: d.docType,
+        folder: d.folder,
+        tags: d.tags,
+        pageCount: d.pages.length,
+        ocrText: d.pages.map((p) => p.ocrText).join('\n\n'),
+        entities: d.intelligence.entities,
+      })),
+    };
+    triggerFileDownload(JSON.stringify(backup, null, 2), 'NovaScan_Library_Export.json', 'application/json');
+  };
+
+  const featureRows: { label: string; free: string; pro: string }[] = [
+    { label: 'Document scanning, 11 filters & QR scanner', free: 'Included', pro: 'Included' },
+    { label: 'ID Card Two-Side A4 & Book Spread Split', free: 'Included', pro: 'Included' },
+    { label: 'Export to Word (.docx), Excel (.xlsx) & PDF', free: 'Included', pro: 'Included' },
+    { label: 'Permanent PII Redaction & Form Fill-and-Sign', free: 'Included', pro: 'Included' },
+    { label: 'Receipt Expense Tracker & Tax Reports', free: 'Included', pro: 'Included' },
+    { label: 'PDF Merge, Split, Watermarks & Searchable OCR', free: 'Included', pro: 'Included' },
+    { label: 'AES-256-GCM Secure Vault & Version Diff', free: 'Included', pro: 'Included' },
+    { label: 'Batch scan page limit', free: 'Up to 100 pages', pro: 'Up to 200 pages' },
+    { label: 'Cloud AI OCR & Assistant quota', free: '50 calls / month', pro: '1,000 calls / month' },
+  ];
+
+  return (
+    <div className="space-y-8 pb-28 lg:pb-12">
+      {/* Appearance & Scanning Preferences */}
+      <section className="rounded-[24px] border border-black/[0.05] dark:border-white/[0.07] bg-white dark:bg-[#171414] p-6 space-y-5">
+        <h2 className="font-display text-base font-semibold text-[#111114] dark:text-white">
+          Scanner & Interface Settings
+        </h2>
+
+        <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+          <div className="py-3.5 flex items-center justify-between gap-4">
+            <div>
+              <div className="text-sm font-medium text-[#111114] dark:text-white">Appearance</div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                Switch between warm alabaster studio and obsidian dark interface
+              </div>
+            </div>
+            <div className="flex items-center gap-1 p-1 rounded-full bg-[#F4F4F6] dark:bg-[#231F1F]">
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ theme: 'light' })}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                  settings.theme === 'light'
+                    ? 'bg-[#0B0B0D] text-white shadow-xs'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
+                }`}
+              >
+                <Sun className="w-3.5 h-3.5" />
+                Light
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ theme: 'dark' })}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                  settings.theme === 'dark'
+                    ? 'bg-[#E0531E] text-white shadow-xs'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
+                }`}
+              >
+                <Moon className="w-3.5 h-3.5" />
+                Dark
+              </button>
+            </div>
+          </div>
+
+          <div className="py-3.5 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <label htmlFor="default-filter" className="text-sm font-medium text-[#111114] dark:text-white">
+                Default Scan Filter
+              </label>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                Applied non-destructively to new camera captures and imports
+              </div>
+            </div>
+            <select
+              id="default-filter"
+              value={settings.defaultFilter}
+              onChange={(e) => onUpdateSettings({ defaultFilter: e.target.value as FilterPreset })}
+              className="h-9 px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#231F1F] text-xs"
+            >
+              {FILTER_PRESETS.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div className="text-sm font-medium text-[#111114] dark:text-white">
+                Automatic Capture on Stability
+              </div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                Captures automatically when live camera corners lock steadily
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.autoCaptureEnabled}
+              onChange={(e) => onUpdateSettings({ autoCaptureEnabled: e.target.checked })}
+              className="w-4 h-4 accent-[#C83E14]"
+            />
+          </label>
+        </div>
+      </section>
+
+      {/* Native Android Project Code Explorer (live from /android) */}
+      <section className="rounded-[24px] border border-black/[0.05] dark:border-white/[0.07] bg-white dark:bg-[#171414] p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#111114] dark:text-white flex items-center gap-2">
+              <Code2 className="w-4 h-4 text-[#C83E14] dark:text-[#F28C38]" />
+              Native Android Studio Project (/android)
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+              Kotlin, Jetpack Compose Material 3, CameraX, OpenCV, ML Kit OCR, Room, Hilt, Keystore AES-GCM, Play Billing, and PdfDocument ({androidFiles.length} files).
+            </p>
+          </div>
+          {selectedAndroidPath && androidFileCode && (
+            <button
+              type="button"
+              onClick={() =>
+                triggerFileDownload(
+                  androidFileCode,
+                  selectedAndroidPath.split('/').pop() || 'NovaScan.kt',
+                  'text/plain'
+                )
+              }
+              className="min-h-[36px] px-3.5 py-1.5 rounded-full bg-[#0B0B0D] dark:bg-[#E0531E] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download File
+            </button>
+          )}
+        </div>
+
+        {androidFiles.length > 0 && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-4 max-h-80 overflow-y-auto rounded-xl border border-black/[0.06] dark:border-white/[0.07] divide-y divide-black/[0.04] dark:divide-white/[0.05]">
+              {androidFiles.map((f) => (
+                <button
+                  key={f.path}
+                  type="button"
+                  onClick={() => setSelectedAndroidPath(f.path)}
+                  className={`w-full text-left px-3 py-2 text-xs font-mono flex items-center justify-between gap-2 cursor-pointer ${
+                    selectedAndroidPath === f.path
+                      ? 'bg-[#0B0B0D] text-white dark:bg-[#E0531E]'
+                      : 'text-zinc-700 dark:text-zinc-300 hover:bg-[#F4F4F6] dark:hover:bg-white/[0.05]'
+                  }`}
+                >
+                  <span className="truncate">{f.path}</span>
+                  <span className="shrink-0 opacity-70">{formatBytes(f.sizeBytes)}</span>
+                </button>
+              ))}
+            </div>
+            <div className="lg:col-span-8 rounded-xl border border-black/[0.06] dark:border-white/[0.07] bg-[#111114] text-zinc-100 p-4 max-h-80 overflow-auto font-mono text-xs leading-relaxed">
+              {loadingCode ? 'Loading source file…' : <pre className="whitespace-pre">{androidFileCode}</pre>}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Privacy, Offline Mode & Storage */}
+      <section className="rounded-[24px] border border-black/[0.05] dark:border-white/[0.07] bg-white dark:bg-[#171414] p-6 space-y-5">
+        <h2 className="font-display text-base font-semibold text-[#111114] dark:text-white flex items-center gap-2">
+          <Shield className="w-4 h-4 text-[#C83E14] dark:text-[#F28C38]" />
+          Privacy, Security & Local Data
+        </h2>
+
+        <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+          <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div className="text-sm font-medium text-[#111114] dark:text-white flex items-center gap-1.5">
+                <WifiOff className="w-3.5 h-3.5 text-zinc-500" />
+                Offline-Only Mode
+              </div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                Blocks all external Cloud AI calls; keeps scanning, filters, PDF tools, and Vault 100% local
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.offlineOnlyMode}
+              onChange={(e) => onUpdateSettings({ offlineOnlyMode: e.target.checked })}
+              className="w-4 h-4 accent-[#C83E14]"
+            />
+          </label>
+
+          <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div className="text-sm font-medium text-[#111114] dark:text-white">
+                Cloud AI Processing Consent
+              </div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                Explicitly authorizes sending selected pages to Cloud AI when you click OCR, Summarize, Translate, or Q&amp;A
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.cloudAiConsent}
+              onChange={(e) => onUpdateSettings({ cloudAiConsent: e.target.checked })}
+              className="w-4 h-4 accent-[#C83E14]"
+            />
+          </label>
+
+          <div className="py-3.5 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <div className="text-sm font-medium text-[#111114] dark:text-white">
+                Local IndexedDB Storage
+              </div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+                {documents.length} documents · {vaultCount} encrypted vault items · {formatBytes(totalBytes)} used
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleExportMetadataBackup}
+              className="min-h-[38px] px-4 py-2 rounded-full border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-[#F4F4F6] dark:hover:bg-white/[0.05] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Library JSON
+            </button>
+          </div>
+
+          <div className="py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-500 dark:text-zinc-400">
+            <span>Legal &amp; Google Play Data Safety</span>
+            <div className="flex items-center gap-4 font-medium">
+              <a
+                href="/privacy"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#C83E14] dark:text-[#F28C38] hover:underline"
+              >
+                Privacy Policy
+              </a>
+              <a
+                href="/terms"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#C83E14] dark:text-[#F28C38] hover:underline"
+              >
+                Terms of Service
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Subscription & Central Entitlement Matrix */}
+      <section className="rounded-[24px] border border-black/[0.05] dark:border-white/[0.07] bg-white dark:bg-[#171414] p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#111114] dark:text-white">
+              Subscription & Central Entitlement Manager
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 max-w-xl">
+              Feature permissions and quotas are enforced centrally across PDF export, batch scanning, Vault encryption, and AI tools.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1 p-1 rounded-full bg-[#F4F4F6] dark:bg-[#231F1F]">
+            {(['free', 'premium'] as SubscriptionTier[]).map((tier) => (
+              <button
+                key={tier}
+                type="button"
+                onClick={() => onUpdateSettings({ subscriptionTier: tier })}
+                className={`px-4 py-1.5 rounded-full text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  settings.subscriptionTier === tier
+                    ? 'bg-[#0B0B0D] dark:bg-[#E0531E] text-white'
+                    : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
+                }`}
+              >
+                {TIER_CONFIGS[tier].label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="p-4 rounded-2xl bg-[#F4F4F6] dark:bg-[#1F1B1B]">
+            <div className="text-xs text-zinc-500 dark:text-zinc-400">Cloud OCR Calls</div>
+            <div className="mt-1 font-display text-xl font-semibold tabular-nums text-[#111114] dark:text-white">
+              {settings.usage.cloudOcrCallsThisMonth}
+              <span className="text-zinc-400 text-sm font-normal"> / {activeTier.monthlyCloudOcrLimit}</span>
+            </div>
+          </div>
+          <div className="p-4 rounded-2xl bg-[#F4F4F6] dark:bg-[#1F1B1B]">
+            <div className="text-xs text-zinc-500 dark:text-zinc-400">AI Assistant Queries</div>
+            <div className="mt-1 font-display text-xl font-semibold tabular-nums text-[#111114] dark:text-white">
+              {settings.usage.aiAssistantQueriesThisMonth}
+              <span className="text-zinc-400 text-sm font-normal"> / {activeTier.monthlyAiQueriesLimit}</span>
+            </div>
+          </div>
+          <div className="p-4 rounded-2xl bg-[#F4F4F6] dark:bg-[#1F1B1B]">
+            <div className="text-xs text-zinc-500 dark:text-zinc-400">PDFs Exported</div>
+            <div className="mt-1 font-display text-xl font-semibold tabular-nums text-[#111114] dark:text-white">
+              {settings.usage.pdfsExportedThisMonth}
+            </div>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto rounded-2xl border border-black/[0.06] dark:border-white/[0.07]">
+          <table className="w-full text-xs text-left">
+            <thead className="bg-[#F4F4F6] dark:bg-[#1F1B1B]">
+              <tr>
+                <th className="px-4 py-2.5 font-semibold text-zinc-700 dark:text-zinc-200">Capability</th>
+                <th className="px-4 py-2.5 font-semibold text-zinc-700 dark:text-zinc-200">Standard ($0)</th>
+                <th className="px-4 py-2.5 font-semibold text-[#C83E14] dark:text-[#F28C38]">
+                  Nova Scan Pro ($6.99/mo)
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+              {featureRows.map((row) => (
+                <tr key={row.label}>
+                  <td className="px-4 py-2.5 font-medium text-[#111114] dark:text-white">{row.label}</td>
+                  <td className="px-4 py-2.5 text-zinc-600 dark:text-zinc-400">{row.free}</td>
+                  <td className="px-4 py-2.5 font-medium text-[#111114] dark:text-white">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Check className="w-3.5 h-3.5 text-[#C83E14] dark:text-[#F28C38]" />
+                      {row.pro}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+};
