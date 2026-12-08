@@ -2,11 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyDocument,
+  cleanOcrTranscript,
+  computeOcrQualityMetrics,
   computeTextDiff,
   extractEntities,
   extractLocalFormFields,
   extractLocalReceiptData,
   extractLocalTables,
+  extractStructuredOcrBlocks,
+  formatOcrAsMarkdown,
   suggestSmartFilename,
   tableToCsv,
 } from './localIntelligence';
@@ -85,3 +89,39 @@ test('computeTextDiff identifies equal, removed, and added lines accurately', ()
   assert.equal(diff.filter((d) => d.type === 'added').length, 2);
   assert.equal(diff.filter((d) => d.type === 'equal').length, 2);
 });
+
+test('extractStructuredOcrBlocks, computeOcrQualityMetrics, cleanOcrTranscript, and formatOcrAsMarkdown produce spatial blocks and structured Markdown', () => {
+  const sample = `VANGUARD STUDIO ARCHITECTURE
+Invoice #VS-2026-089
+Bill To: Atlas Mobility Labs
+Email: accounts@atlasmobility.example
+Item | Qty | Unit Price | Line Total
+Optical Calibration | 2 | $1,250.00 | $2,500.00
+Balance Due: $2,500.00`;
+
+  const blocks = extractStructuredOcrBlocks(sample);
+  assert.ok(blocks.length >= 6);
+  assert.equal(blocks[0].category, 'heading');
+  assert.ok(blocks.some((b) => b.category === 'key_value' && b.key === 'Bill To'));
+  assert.ok(blocks.some((b) => b.category === 'table'));
+  assert.ok(blocks.some((b) => b.category === 'amount' && b.value === '$2,500.00'));
+  for (const blk of blocks) {
+    assert.ok(blk.bbox.x >= 0 && blk.bbox.x <= 1);
+    assert.ok(blk.bbox.y >= 0 && blk.bbox.y <= 1);
+    assert.ok(blk.bbox.width > 0 && blk.bbox.height > 0);
+  }
+
+  const metrics = computeOcrQualityMetrics(sample, blocks);
+  assert.ok(metrics.overallConfidence >= 95);
+  assert.equal(metrics.readabilityGrade, 'Archival HD');
+  assert.ok(metrics.structuredFieldsCount >= 3);
+
+  const cleaned = cleanOcrTranscript('Total: $  1 , 250.00   \n\n\n\nThank you');
+  assert.equal(cleaned, 'Total: $1,250.00\n\nThank you');
+
+  const md = formatOcrAsMarkdown('Invoice_2026.pdf', sample, extractLocalTables(sample));
+  assert.ok(md.includes('# Invoice_2026'));
+  assert.ok(md.includes('## Key Fields'));
+  assert.ok(md.includes('| Item | Qty | Unit Price | Line Total |'));
+});
+

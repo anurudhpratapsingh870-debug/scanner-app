@@ -24,16 +24,23 @@
 -dontwarn okio.**
 -dontwarn retrofit2.**
 
-# Room Entities & DAOs
+# Room Entities, FTS4 Virtual Tables & DAOs
 -keep class * extends androidx.room.RoomDatabase
 -keep @androidx.room.Entity class *
+-keep @androidx.room.Fts4 class *
 -keep class com.novascan.app.data.local.** { *; }
+-keep class com.novascan.app.domain.** { *; }
+-keep,includedescriptorclasses class com.novascan.app.domain.**$$serializer { *; }
+-keep class com.novascan.app.vision.** { *; }
+-keep class com.novascan.app.export.** { *; }
+-keep class com.novascan.app.finance.** { *; }
+-keep class com.novascan.app.ocr.** { *; }
 
 # OpenCV JNI bridge
 -keep class org.opencv.** { *; }
 -dontwarn org.opencv.**
 
-# Google ML Kit Text Recognition
+# Google ML Kit Text Recognition & Barcode Scanning
 -keep class com.google.mlkit.** { *; }
 -dontwarn com.google.mlkit.**
 

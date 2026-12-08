@@ -88,24 +88,21 @@ fun DocumentsLibraryScreen(
     onOpenDocument: (String) -> Unit
 ) {
     var scope by remember { mutableStateOf(LibraryTab.ALL) }
-    var query by remember { mutableStateOf("") }
+    val query by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val ftsResults by viewModel.ftsFilteredDocuments.collectAsStateWithLifecycle()
     val vaultUnlocked by viewModel.vaultUnlocked.collectAsStateWithLifecycle()
     val decryptedTexts by viewModel.decryptedVaultTexts.collectAsStateWithLifecycle()
 
-    val filtered = documents.filter { item ->
+    val sourceDocs = if (query.isBlank()) documents else ftsResults
+    val filtered = sourceDocs.filter { item ->
         val d = item.document
-        val matchesScope = when (scope) {
+        when (scope) {
             LibraryTab.ALL -> !d.trashed && !d.archived
             LibraryTab.STARRED -> !d.trashed && !d.archived && d.favorite
             LibraryTab.ARCHIVE -> !d.trashed && d.archived
             LibraryTab.TRASH -> d.trashed
             LibraryTab.VAULT -> false
         }
-        val matchesQuery = query.isBlank() ||
-            d.title.contains(query, ignoreCase = true) ||
-            d.folder.contains(query, ignoreCase = true) ||
-            item.pages.any { it.ocrText.contains(query, ignoreCase = true) }
-        matchesScope && matchesQuery
     }
 
     LazyColumn(
@@ -195,8 +192,8 @@ fun DocumentsLibraryScreen(
             item {
                 OutlinedTextField(
                     value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text("Search filenames, folders, or OCR text…") },
+                    onValueChange = { viewModel.setSearchQuery(it) },
+                    placeholder = { Text("Search filenames, folders, or FTS4 indexed OCR text…") },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
                     singleLine = true

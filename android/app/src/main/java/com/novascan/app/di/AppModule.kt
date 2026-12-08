@@ -29,7 +29,7 @@ object AppModule {
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): NovaScanDatabase =
         Room.databaseBuilder(context, NovaScanDatabase::class.java, "nova_scan.db")
-            .fallbackToDestructiveMigrationOnDowngrade()
+            .fallbackToDestructiveMigration()
             .build()
 
     @Provides

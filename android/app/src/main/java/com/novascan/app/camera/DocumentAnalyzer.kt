@@ -39,6 +39,7 @@ class DocumentAnalyzer(
 
     private var lastAnalyzedMs = 0L
     private var previousQuad: QuadPoints? = null
+    private var smoothedQuad: QuadPoints? = null
     private var stableFrames = 0
 
     override fun analyze(image: ImageProxy) {
@@ -76,14 +77,15 @@ class DocumentAnalyzer(
         try {
             val detection = processor.detectDocumentQuad(gray)
             val quality = processor.assessCaptureQuality(gray)
+            val smooth = smoothQuadEma(detection.quad)
 
             val isGoodQuality = !quality.isBlurry && !quality.isLowLight && detection.detected && detection.confidence >= 0.42f
-            if (isGoodQuality && previousQuad != null && quadDelta(previousQuad!!, detection.quad) < 0.025f) {
+            if (isGoodQuality && previousQuad != null && quadDelta(previousQuad!!, smooth) < 0.025f) {
                 stableFrames += 1
             } else {
                 stableFrames = if (isGoodQuality) 1 else 0
             }
-            previousQuad = detection.quad
+            previousQuad = smooth
 
             val progress = (stableFrames / 6f).coerceIn(0f, 1f)
             val trigger = autoCaptureEnabledProvider() && stableFrames >= 6
@@ -93,7 +95,7 @@ class DocumentAnalyzer(
 
             onStateUpdated(
                 LiveScanFrameState(
-                    quad = detection.quad,
+                    quad = smooth,
                     detected = detection.detected,
                     confidence = detection.confidence,
                     stabilityProgress = progress,
@@ -105,6 +107,34 @@ class DocumentAnalyzer(
             gray.release()
             image.close()
         }
+    }
+
+    /**
+     * Exponential Moving Average (EMA) corner smoother.
+     * Eliminates high-frequency corner jitter on live camera preview while snapping
+     * fast (alpha = 0.78f) when the document shifts significantly (> 0.16 normalized).
+     */
+    private fun smoothQuadEma(next: QuadPoints): QuadPoints {
+        val current = smoothedQuad
+        if (current == null) {
+            smoothedQuad = next
+            return next
+        }
+        val delta = quadDelta(current, next)
+        val alpha = if (delta > 0.16f) 0.78f else 0.34f
+        fun lerpPt(a: com.novascan.app.domain.NormalizedPoint, b: com.novascan.app.domain.NormalizedPoint) =
+            com.novascan.app.domain.NormalizedPoint(
+                x = a.x + (b.x - a.x) * alpha,
+                y = a.y + (b.y - a.y) * alpha
+            )
+        val updated = QuadPoints(
+            topLeft = lerpPt(current.topLeft, next.topLeft),
+            topRight = lerpPt(current.topRight, next.topRight),
+            bottomRight = lerpPt(current.bottomRight, next.bottomRight),
+            bottomLeft = lerpPt(current.bottomLeft, next.bottomLeft)
+        )
+        smoothedQuad = updated
+        return updated
     }
 
     private fun quadDelta(a: QuadPoints, b: QuadPoints): Float {

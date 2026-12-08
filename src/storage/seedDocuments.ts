@@ -178,11 +178,95 @@ export function renderRealisticDocumentCanvas(spec: PaperSpec): {
   };
 }
 
+export type DeskStudioSampleVariant = 'invoice' | 'receipt' | 'form' | 'contract' | 'notes';
+
+export function getDeskCameraSampleOcrText(variant: DeskStudioSampleVariant): string {
+  switch (variant) {
+    case 'invoice':
+      return `NORTHSTAR SYSTEMS LLC
+Invoice #NS-2026-418
+Issued: December 4, 2026
+Terms: NET 30
+Bill To: Meridian Operations Group
+Billing Email: ap@meridianops.example
+Phone: +1 (415) 555-0192
+
+Summary of Professional Services
+Document workflow architecture, optical QA calibration, and PDF compliance audit.
+
+Service Item | Hours | Rate | Amount
+CV Pipeline Review | 16 | $150.00 | $2,400.00
+PDF Accessibility QA | 10 | $140.00 | $1,400.00
+
+Subtotal: $3,800.00
+Sales Tax (8.5%): $323.00
+Balance Due: $4,123.00
+Remit Payment via ACH · Reference NS-2026-418 · Due January 3, 2027`;
+    case 'receipt':
+      return `KINETIC ROASTERS & PAPER
+742 Market St, San Francisco · Receipt #8841
+Date: December 6, 2026
+Cashier: M. Lin
+Card Ending: 4821 (Contactless)
+
+Single Origin Pour Over $6.50
+Archival Grid Notebook A5 $18.00
+Fine Liner Ink Set (0.3mm) $14.50
+
+Subtotal: $39.00
+Sales Tax (8.625%): $3.36
+Total: $42.36
+Thank you for your purchase! support@kineticroasters.example`;
+    case 'form':
+      return `EQUIPMENT RELEASE APPLICATION FORM
+Engineering Lab Operations · Form LAB-2026-09
+Please print clearly or complete digitally before checkout.
+
+Applicant Name: Elena Rostova
+Department: Computer Vision Research
+Work Email: elena.rostova@northlab.example
+Phone: +1 (650) 555-0148
+Checkout Date: 2026-12-06
+Expected Return Date: 2026-12-20
+Asset Serial Number: 
+Supervisor Approval Signature: 
+
+[x] Calibration certificate verified
+[ ] Insurance rider attached
+Return signed form to Lab Desk B-204 · labops@northlab.example`;
+    case 'contract':
+      return `MASTER SERVICE & NDA AGREEMENT
+Agreement ID: MSA-2026-904
+Effective Date: December 6, 2026
+Client: Horizon Robotics Corp
+Legal Contact: counsel@horizonrobotics.example
+
+1. Deliverables & Acceptance
+Provider shall deliver embedded OpenCV perspective warp modules and on-device OCR indexing.
+
+2. Fee Schedule
+Total Contract Value: $16,400.00
+Payment Schedule: Net 15 upon delivery
+
+3. Confidentiality
+Both parties agree to protect all proprietary source code under AES-256-GCM encryption standards.`;
+    case 'notes':
+      return `OPTICAL ENGINEERING LAB NOTES — SESSION 14
+Topic: Sub-Pixel Corner Refinement & Adaptive OCR Binarization
+Date: December 5, 2026
+Lead Researcher: Dr. S. Lindqvist (slindqvist@opticslab.example)
+
+1. Sobel gradient magnitude highlights high-contrast paper boundaries against dark desk surfaces.
+2. Exponential Moving Average (EMA) corner smoothing eliminates viewfinder jitter during handheld capture.
+3. Bradley integral-image thresholding normalizes uneven lighting in O(1) operations per pixel.`;
+  }
+}
+
 /**
  * Generates a slightly tilted photograph of a paper document on a dark desk
  * for testing real perspective boundary detection & homography correction in the Camera Studio!
  */
-export function renderDeskCameraSampleCanvas(variant: 'invoice' | 'receipt' | 'form'): string {
+export function renderDeskCameraSampleCanvas(variant: DeskStudioSampleVariant): string {
   if (typeof document === 'undefined') return '';
   const w = 960;
   const h = 1240;
@@ -265,6 +349,55 @@ export function renderDeskCameraSampleCanvas(variant: 'invoice' | 'receipt' | 'f
           footer: 'POS #04 · Keep receipt for 30-day exchange',
           simulateShadow: true,
         }
+      : variant === 'contract'
+      ? {
+          width: 780,
+          height: 1020,
+          paperTint: '#FAF9F6',
+          accentColor: '#991B1B',
+          headerTitle: 'MASTER SERVICE & NDA AGREEMENT',
+          headerSub: 'Agreement ID: MSA-2026-904 · Effective December 6, 2026',
+          badgeText: 'LEGAL',
+          lines: [
+            'Client: Horizon Robotics Corp',
+            'Legal Contact: counsel@horizonrobotics.example',
+            '---',
+            '## 1. Deliverables & Acceptance',
+            'Provider shall deliver embedded OpenCV perspective warp modules',
+            'and on-device OCR indexing.',
+            '## 2. Fee Schedule',
+            '**Total Contract Value: $16,400.00 (Net 15 upon delivery)**',
+            '## 3. Confidentiality',
+            'Both parties agree to protect all proprietary source code under',
+            'AES-256-GCM encryption standards.',
+          ],
+          footer: 'Signed & Executed · Horizon Robotics Legal Dept',
+          simulateShadow: true,
+        }
+      : variant === 'notes'
+      ? {
+          width: 780,
+          height: 1020,
+          paperTint: '#FCFBF7',
+          accentColor: '#4338CA',
+          headerTitle: 'OPTICAL ENGINEERING LAB NOTES',
+          headerSub: 'Session 14 · Sub-Pixel Corner Refinement & Adaptive OCR',
+          badgeText: 'NOTES',
+          lines: [
+            'Date: December 5, 2026 · Lead: Dr. S. Lindqvist',
+            'Contact: slindqvist@opticslab.example',
+            '---',
+            '## Key Findings',
+            '1. Sobel gradient magnitude highlights high-contrast paper',
+            '   boundaries against dark desk surfaces.',
+            '2. Exponential Moving Average (EMA) corner smoothing eliminates',
+            '   viewfinder jitter during handheld capture.',
+            '3. Bradley integral-image thresholding normalizes uneven',
+            '   lighting in O(1) operations per pixel.',
+          ],
+          footer: 'Optics Lab Archive · Notebook 14',
+          simulateShadow: true,
+        }
       : {
           width: 780,
           height: 1020,
@@ -296,7 +429,6 @@ export function renderDeskCameraSampleCanvas(variant: 'invoice' | 'receipt' | 'f
   const tmpCanvas = document.createElement('canvas');
   tmpCanvas.width = pageSpec.width;
   tmpCanvas.height = pageSpec.height;
-  // Re-draw synchronously by reusing a hidden image? Better: draw directly transformed!
   ctx.save();
   ctx.translate(w / 2, h / 2);
   ctx.rotate(-0.045);
@@ -438,6 +570,7 @@ function buildSeedDocument(
       receipt,
       tables,
       formFields,
+      ocrConfidence: 98,
       suggestedFilename: title,
       analyzedBy: 'local',
       lastAnalyzedAt: now,

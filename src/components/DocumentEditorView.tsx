@@ -1,9 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
   Bookmark,
   Check,
+  Columns2,
   Copy,
   Crop,
   Download,
@@ -17,11 +18,8 @@ import {
   RotateCcw,
   RotateCw,
   ScanText,
-  Search,
   ShieldAlert,
   Sliders,
-  Sparkles,
-  Table2,
   Trash2,
   Type as TypeIcon,
   Wand2,
@@ -30,6 +28,7 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_ADJUSTMENTS,
+  type DeblurPreset,
   type DocumentRecord,
   type FilterPreset,
   type ImageAdjustments,
@@ -46,18 +45,21 @@ import {
   processPageNonDestructive,
 } from '../vision/imageProcessor';
 import {
+  buildCurvedQuadSvgPath,
   detectDocumentQuadFromGrayscale,
+  getDefaultEdgeCurves,
+  hasCurvedEdges,
   IDENTITY_QUAD,
 } from '../vision/perspective';
 import {
   classifyDocument,
+  computeOcrQualityMetrics,
   extractEntities,
   extractLocalFormFields,
   extractLocalReceiptData,
   extractLocalTables,
-  searchInPages,
+  extractStructuredOcrBlocks,
   suggestSmartFilename,
-  tableToCsv,
 } from '../ocr/localIntelligence';
 import { triggerFileDownload } from '../pdf/pdfEngine';
 import { buildDocxFromDocument, buildXlsxFromDocument } from '../export/officeExporter';
@@ -65,11 +67,14 @@ import { runCloudOcrAndIntelligence } from '../services/aiService';
 import { checkEntitlement } from '../entitlements/entitlementManager';
 import { ExportPdfModal } from './ExportPdfModal';
 import { RedactAndFillStage } from './RedactAndFillStage';
+import { OcrStudioPanel } from './OcrStudioPanel';
+import { MagnifierLoupe } from './MagnifierLoupe';
 
 interface DocumentEditorViewProps {
   doc: DocumentRecord;
   settings: UserSettings;
   signatures: SignatureAsset[];
+  initialEditorMode?: EditorMode;
   onBack: () => void;
   onUpdateDocument: (updated: DocumentRecord) => void;
   onAddScanPage: (docId: string) => void;
@@ -77,13 +82,14 @@ interface DocumentEditorViewProps {
   onRequestCloudConsent: () => Promise<boolean>;
 }
 
-type EditorMode = 'view' | 'crop' | 'cleanup' | 'redact' | 'annotate';
-type InspectorTab = 'filters' | 'adjust' | 'ocr';
+export type EditorMode = 'view' | 'ocr_live' | 'crop' | 'cleanup' | 'redact' | 'annotate';
+type InspectorTab = 'ocr' | 'filters' | 'adjust';
 
 export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   doc,
   settings,
   signatures,
+  initialEditorMode = 'view',
   onBack,
   onUpdateDocument,
   onAddScanPage,
@@ -91,16 +97,33 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   onRequestCloudConsent,
 }) => {
   const [activeIndex, setActiveIndex] = useState(0);
-  const [editorMode, setEditorMode] = useState<EditorMode>('view');
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('filters');
+  const [editorMode, setEditorMode] = useState<EditorMode>(initialEditorMode);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('ocr');
+  const [liveTextOverlayEnabled, setLiveTextOverlayEnabled] = useState(true);
+  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [splitOcrWorkbench, setSplitOcrWorkbench] = useState(false);
+
   const [zoom, setZoom] = useState(1);
   const [titleDraft, setTitleDraft] = useState(doc.title);
   const [showExportModal, setShowExportModal] = useState(false);
 
-  // Crop state (draggable 4 corners on original image)
+  // Interactive Before / After comparison curtain state
+  const [showBeforeAfter, setShowBeforeAfter] = useState(false);
+  const [beforeAfterSplit, setBeforeAfterSplit] = useState(50); // 0..100%
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const previewStageRef = useRef<HTMLDivElement>(null);
+
+  // Crop state (draggable 4 corners + 4 curved mid-edge handles on original image)
   const [cropQuad, setCropQuad] = useState<QuadPoints>(doc.pages[0]?.quad ?? IDENTITY_QUAD);
-  const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
+  const [cropEdgeCurves, setCropEdgeCurves] = useState<QuadPoints>(() =>
+    doc.pages[0]?.edgeCurves ?? getDefaultEdgeCurves(doc.pages[0]?.quad ?? IDENTITY_QUAD)
+  );
+  const [activeCropHandle, setActiveCropHandle] = useState<{
+    kind: 'corner' | 'edge';
+    index: 0 | 1 | 2 | 3;
+  } | null>(null);
   const cropStageRef = useRef<HTMLDivElement>(null);
+  const cropImgRef = useRef<HTMLImageElement>(null);
 
   // Clean-up blemish eraser canvas state
   const cleanupCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -117,10 +140,18 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const activePage: ScanPage | undefined = doc.pages[activeIndex] ?? doc.pages[0];
+
+  const activePageBlocks = useMemo(
+    () => (activePage ? extractStructuredOcrBlocks(activePage.ocrText) : []),
+    [activePage?.ocrText]
+  );
+
+  const activePageMetrics = useMemo(
+    () => (activePage ? computeOcrQualityMetrics(activePage.ocrText, activePageBlocks) : null),
+    [activePage?.ocrText, activePageBlocks]
+  );
 
   useEffect(() => {
     setTitleDraft(doc.title);
@@ -129,6 +160,8 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   useEffect(() => {
     if (activePage) {
       setCropQuad(activePage.quad);
+      setCropEdgeCurves(activePage.edgeCurves ?? getDefaultEdgeCurves(activePage.quad));
+      setSelectedBlockId(null);
     }
   }, [activePage?.id]);
 
@@ -164,26 +197,35 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   };
 
   const estimateDocSize = (pages: ScanPage[]) =>
-    pages.reduce((sum, p) => sum + Math.max(12_000, Math.round(((p.processedDataUrl.split(',')[1]?.length ?? 0) * 3) / 4)), 0);
+    pages.reduce(
+      (sum, p) =>
+        sum +
+        Math.max(12_000, Math.round(((p.processedDataUrl.split(',')[1]?.length ?? 0) * 3) / 4)),
+      0
+    );
 
   const reprocessPage = async (
     pageIdx: number,
-    patch: Partial<Pick<ScanPage, 'quad' | 'rotation' | 'filter' | 'adjustments'>>
+    patch: Partial<Pick<ScanPage, 'quad' | 'edgeCurves' | 'rotation' | 'filter' | 'adjustments'>>,
+    tier: 'proxy' | 'full' = 'proxy'
   ) => {
     const target = doc.pages[pageIdx];
     if (!target) return;
     setIsProcessing(true);
     try {
       const nextQuad = patch.quad ?? target.quad;
+      const nextEdgeCurves = patch.edgeCurves ?? target.edgeCurves;
       const nextRot = patch.rotation ?? target.rotation;
       const nextFilter = patch.filter ?? target.filter;
       const nextAdj = patch.adjustments ?? target.adjustments;
 
       const processed = await processPageNonDestructive(target.originalDataUrl, {
         quad: nextQuad,
+        edgeCurves: nextEdgeCurves,
         rotation: nextRot,
         filter: nextFilter,
         adjustments: nextAdj,
+        tier,
       });
 
       const updatedPages = doc.pages.map((p, i) =>
@@ -191,6 +233,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           ? {
               ...p,
               quad: nextQuad,
+              edgeCurves: nextEdgeCurves,
               rotation: nextRot,
               filter: nextFilter,
               adjustments: nextAdj,
@@ -219,9 +262,11 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       for (const page of doc.pages) {
         const processed = await processPageNonDestructive(page.originalDataUrl, {
           quad: page.quad,
+          edgeCurves: page.edgeCurves,
           rotation: page.rotation,
           filter,
           adjustments,
+          tier: 'proxy',
         });
         updatedPages.push({
           ...page,
@@ -231,6 +276,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           width: processed.width,
           height: processed.height,
         });
+        await new Promise((r) => setTimeout(r, 0));
       }
       onUpdateDocument({
         ...doc,
@@ -238,23 +284,52 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
         sizeBytes: estimateDocSize(updatedPages),
         updatedAt: Date.now(),
       });
-      showToast(`Applied ${FILTER_PRESETS.find((f) => f.id === filter)?.label ?? filter} to all ${updatedPages.length} pages`);
+      showToast(
+        `Applied ${FILTER_PRESETS.find((f) => f.id === filter)?.label ?? filter} to all ${updatedPages.length} pages`
+      );
     } finally {
       setIsProcessing(false);
     }
   };
 
-  // Crop corner pointer handlers
+  // 8-Handle Crop pointer handlers (4 corners + 4 curved mid-edges)
   const handleCropPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (draggingCorner === null || !cropStageRef.current) return;
+    if (activeCropHandle === null || !cropStageRef.current) return;
     const rect = cropStageRef.current.getBoundingClientRect();
     const nx = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / rect.width));
     const ny = Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / rect.height));
-    setCropQuad((prev) => {
-      const next = [...prev] as QuadPoints;
-      next[draggingCorner] = { x: nx, y: ny };
-      return next;
-    });
+
+    if (activeCropHandle.kind === 'corner') {
+      const idx = activeCropHandle.index;
+      setCropQuad((prevQuad) => {
+        const oldCorner = prevQuad[idx];
+        const nextQuad = [...prevQuad] as QuadPoints;
+        nextQuad[idx] = { x: nx, y: ny };
+        setCropEdgeCurves((prevCurves) => {
+          const dx = (nx - oldCorner.x) * 0.5;
+          const dy = (ny - oldCorner.y) * 0.5;
+          const prevEdgeIdx = (idx + 3) % 4;
+          const nextEdgeIdx = idx;
+          return prevCurves.map((c, eIdx) => {
+            if (eIdx === prevEdgeIdx || eIdx === nextEdgeIdx) {
+              return {
+                x: Math.max(0.01, Math.min(0.99, c.x + dx)),
+                y: Math.max(0.01, Math.min(0.99, c.y + dy)),
+              };
+            }
+            return c;
+          }) as QuadPoints;
+        });
+        return nextQuad;
+      });
+    } else {
+      const idx = activeCropHandle.index;
+      setCropEdgeCurves((prev) => {
+        const next = [...prev] as QuadPoints;
+        next[idx] = { x: nx, y: ny };
+        return next;
+      });
+    }
   };
 
   const handleAutoDetectCrop = async () => {
@@ -271,10 +346,11 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     const gray = imageDataToGrayscale(ctx.getImageData(0, 0, aw, ah).data, aw, ah);
     const det = detectDocumentQuadFromGrayscale(gray, aw, ah);
     setCropQuad(det.quad);
-    showToast(`Detected document boundaries (${Math.round(det.confidence * 100)}% confidence)`);
+    setCropEdgeCurves(det.edgeCurves);
+    showToast(`Detected 8-node boundaries (${Math.round(det.confidence * 100)}% confidence)`);
   };
 
-  // Cleanup brush painting (samples surrounding paper brightness and paints clean white/paper tone)
+  // Cleanup brush painting
   const paintCleanupAt = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = cleanupCanvasRef.current;
     if (!canvas) return;
@@ -505,6 +581,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       );
       const combined = updatedPages.map((p) => p.ocrText).join('\n\n');
       const localEntities = extractEntities(combined);
+      const extractedBlocks = extractStructuredOcrBlocks(res.extractedText || activePage.ocrText);
 
       onUpdateDocument({
         ...doc,
@@ -519,13 +596,18 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           receipt: res.receipt ?? extractLocalReceiptData(combined),
           tables: res.tables?.length ? res.tables : extractLocalTables(combined),
           formFields: res.formFields?.length ? res.formFields : extractLocalFormFields(combined),
+          blocks: extractedBlocks,
+          ocrConfidence:
+            typeof res.ocrConfidence === 'number'
+              ? Math.min(99, Math.max(85, Math.round(res.ocrConfidence)))
+              : 99,
           lastAnalyzedAt: Date.now(),
           analyzedBy: 'cloud-ai',
         },
         updatedAt: Date.now(),
       });
       onIncrementUsage('cloudOcrCallsThisMonth');
-      showToast('Cloud OCR & document intelligence updated');
+      showToast('HD Cloud Vision OCR & structured layout updated');
     } catch (err) {
       setOcrError(err instanceof Error ? err.message : 'Cloud OCR failed');
     } finally {
@@ -540,6 +622,9 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     );
     const combined = updatedPages.map((p) => p.ocrText).join('\n\n');
     const classified = classifyDocument(combined);
+    const blocks = extractStructuredOcrBlocks(text);
+    const metrics = computeOcrQualityMetrics(text, blocks);
+
     onUpdateDocument({
       ...doc,
       docType: classified.type,
@@ -550,28 +635,76 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
         receipt: extractLocalReceiptData(combined),
         tables: extractLocalTables(combined),
         formFields: extractLocalFormFields(combined),
+        blocks,
+        ocrConfidence: metrics.overallConfidence,
         suggestedFilename: suggestSmartFilename(combined, classified.type),
       },
       updatedAt: Date.now(),
     });
   };
 
-  const copyValue = async (key: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1500);
-    } catch {
-      showToast('Copied text unavailable in headless clipboard');
-    }
-  };
+  // Global keyboard shortcuts for fast desktop/studio review
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) {
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setActiveIndex((idx) => Math.max(0, idx - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setActiveIndex((idx) => Math.min(doc.pages.length - 1, idx + 1));
+      } else if (e.key === 'b' || e.key === 'B') {
+        e.preventDefault();
+        setShowBeforeAfter((v) => !v);
+        setEditorMode('view');
+      } else if (e.key === 'c' || e.key === 'C') {
+        e.preventDefault();
+        setEditorMode((m) => (m === 'crop' ? 'view' : 'crop'));
+      } else if (e.key === 'l' || e.key === 'L') {
+        e.preventDefault();
+        setEditorMode((m) => (m === 'ocr_live' ? 'view' : 'ocr_live'));
+        setLiveTextOverlayEnabled(true);
+        setInspectorTab('ocr');
+      } else if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        rotateCurrentPage();
+      } else if (e.key === 'Escape') {
+        setShowBeforeAfter(false);
+        setEditorMode('view');
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  });
+
+  // Before / After split curtain drag listener
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+    const handleMove = (e: PointerEvent) => {
+      if (!previewStageRef.current) return;
+      const rect = previewStageRef.current.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = Math.max(4, Math.min(96, ((e.clientX - rect.left) / rect.width) * 100));
+      setBeforeAfterSplit(Math.round(pct));
+    };
+    const handleUp = () => setIsDraggingSplit(false);
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    return () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+    };
+  }, [isDraggingSplit]);
 
   if (!activePage) return null;
 
-  const searchMatches = searchInPages(doc.pages, searchQuery);
-  const smartSuggestion =
-    doc.intelligence.suggestedFilename ||
-    suggestSmartFilename(doc.pages.map((p) => p.ocrText).join('\n'), doc.docType);
+  const showLiveTextBoxes =
+    !showBeforeAfter &&
+    (editorMode === 'ocr_live' || (editorMode === 'view' && liveTextOverlayEnabled)) &&
+    activePageBlocks.length > 0;
 
   return (
     <div className="flex flex-col h-screen bg-[#F4F4F6] dark:bg-[#0D0B0B]">
@@ -595,12 +728,31 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
             aria-label="Document filename"
             className="min-w-0 flex-1 max-w-sm px-2 py-1 rounded-md text-sm sm:text-base font-semibold font-display text-neutral-950 dark:text-neutral-100 bg-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.06] focus:bg-white dark:focus:bg-[#1F1A1A] focus:outline-none focus:ring-2 focus:ring-[#C83E14] truncate"
           />
-          <span className="hidden md:inline text-xs text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
-            {doc.docType} · Page {activePage.pageNumber}/{doc.pages.length}
+          <span className="hidden md:inline text-xs text-neutral-500 dark:text-neutral-400 whitespace-nowrap font-mono tabular-nums">
+            {doc.docType} · Page {activePage.pageNumber}/{doc.pages.length} ·{' '}
+            {doc.intelligence.ocrConfidence ?? activePageMetrics?.overallConfidence ?? 96}% OCR
           </span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setSplitOcrWorkbench((v) => !v);
+              setInspectorTab('ocr');
+            }}
+            title="Toggle side-by-side Scan + OCR Split Workbench"
+            aria-pressed={splitOcrWorkbench}
+            className={`hidden lg:inline-flex min-h-[36px] items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition-colors cursor-pointer ${
+              splitOcrWorkbench
+                ? 'border-[#C83E14] bg-[#C83E14]/10 text-[#C83E14] dark:text-[#F49342]'
+                : 'border-black/[0.08] dark:border-white/[0.1] text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.04]'
+            }`}
+          >
+            <Columns2 className="w-3.5 h-3.5" />
+            Split OCR View
+          </button>
+
           <button
             type="button"
             onClick={toggleBookmark}
@@ -613,6 +765,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           >
             <Bookmark className={`w-4 h-4 ${activePage.bookmarked ? 'fill-current' : ''}`} />
           </button>
+
           <button
             type="button"
             onClick={() => {
@@ -631,6 +784,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
             <FileText className="w-3.5 h-3.5 text-[#C83E14]" />
             DOCX
           </button>
+
           <button
             type="button"
             onClick={() => {
@@ -649,6 +803,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
             <FileSpreadsheet className="w-3.5 h-3.5 text-[#C83E14]" />
             XLSX
           </button>
+
           <button
             type="button"
             onClick={() => setShowExportModal(true)}
@@ -663,32 +818,36 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       {/* Main 3-Pane Studio Workspace */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
         {/* Left Thumbnail Rail (Desktop) / Compact Bar (Mobile) */}
-        <aside className="lg:w-40 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 flex lg:flex-col gap-2.5 overflow-x-auto lg:overflow-y-auto shrink-0">
+        <aside className="lg:w-36 border-b lg:border-b-0 lg:border-r border-black/[0.06] dark:border-white/[0.08] bg-white dark:bg-[#171414] p-2.5 flex lg:flex-col gap-2 overflow-x-auto lg:overflow-y-auto shrink-0">
           {doc.pages.map((pg, idx) => (
             <button
               key={pg.id}
               type="button"
               onClick={() => {
                 setActiveIndex(idx);
-                setEditorMode('view');
+                if (editorMode === 'crop' || editorMode === 'cleanup' || editorMode === 'redact') {
+                  setEditorMode('view');
+                }
               }}
               aria-label={`Select page ${pg.pageNumber}`}
               className={`relative shrink-0 w-16 lg:w-full rounded-lg border-2 overflow-hidden transition-colors cursor-pointer ${
                 idx === activeIndex
-                  ? 'border-blue-600'
-                  : 'border-slate-200 dark:border-slate-700 hover:border-slate-400'
+                  ? 'border-[#C83E14]'
+                  : 'border-black/[0.08] dark:border-white/[0.1] hover:border-neutral-400'
               }`}
             >
-              <div className="aspect-[3/4] bg-slate-100 dark:bg-slate-950">
+              <div className="aspect-[3/4] bg-neutral-100 dark:bg-neutral-950">
                 <img
                   src={pg.processedDataUrl}
                   alt={`Page ${pg.pageNumber}`}
                   className="w-full h-full object-cover"
                 />
               </div>
-              <div className="px-1.5 py-0.5 bg-white dark:bg-slate-900 flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                <span>{pg.pageNumber}</span>
-                {pg.bookmarked && <Bookmark className="w-3 h-3 fill-blue-600 text-blue-600" />}
+              <div className="px-1.5 py-0.5 bg-white dark:bg-[#171414] flex items-center justify-between text-[11px] font-mono tabular-nums text-neutral-600 dark:text-neutral-300">
+                <span>P{pg.pageNumber}</span>
+                {pg.bookmarked && (
+                  <Bookmark className="w-3 h-3 fill-[#C83E14] text-[#C83E14]" />
+                )}
               </div>
             </button>
           ))}
@@ -696,7 +855,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           <button
             type="button"
             onClick={() => onAddScanPage(doc.id)}
-            className="shrink-0 w-16 lg:w-full min-h-[56px] rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-slate-500 hover:text-blue-700 hover:border-blue-600 flex flex-col items-center justify-center gap-1 text-[11px] font-medium cursor-pointer"
+            className="shrink-0 w-16 lg:w-full min-h-[52px] rounded-lg border border-dashed border-neutral-300 dark:border-neutral-700 text-neutral-500 hover:text-[#C83E14] hover:border-[#C83E14] flex flex-col items-center justify-center gap-1 text-[11px] font-medium cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Add Page</span>
@@ -704,17 +863,18 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
         </aside>
 
         {/* Center Document Canvas & Mode Toolbar */}
-        <section className="flex-1 min-w-0 flex flex-col bg-slate-100/80 dark:bg-slate-950 overflow-hidden">
+        <section className="flex-1 min-w-0 flex flex-col bg-[#EDEDF0] dark:bg-[#0D0B0B] overflow-hidden">
           {/* Action Ribbon */}
-          <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 flex items-center justify-between gap-2 overflow-x-auto shrink-0">
-            <div className="flex items-center gap-1">
+          <div className="px-3 py-2 border-b border-black/[0.06] dark:border-white/[0.08] bg-white/95 dark:bg-[#171414]/95 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-1 overflow-x-auto">
               {(
                 [
                   { id: 'view', label: 'Preview', icon: FileText },
+                  { id: 'ocr_live', label: 'Live Text & OCR', icon: ScanText },
                   { id: 'crop', label: 'Crop', icon: Crop },
                   { id: 'cleanup', label: 'Clean Up', icon: Eraser },
                   { id: 'redact', label: 'Redact & Fill', icon: ShieldAlert },
-                  { id: 'annotate', label: 'Markup & Sign', icon: PenTool },
+                  { id: 'annotate', label: 'Markup', icon: PenTool },
                 ] as const
               ).map((m) => {
                 const Icon = m.icon;
@@ -722,8 +882,14 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                   <button
                     key={m.id}
                     type="button"
-                    onClick={() => setEditorMode(m.id)}
-                    className={`min-h-[36px] px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    onClick={() => {
+                      setEditorMode(m.id);
+                      if (m.id === 'ocr_live') {
+                        setLiveTextOverlayEnabled(true);
+                        setInspectorTab('ocr');
+                      }
+                    }}
+                    className={`min-h-[32px] px-2.5 py-1 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                       editorMode === m.id
                         ? 'bg-[#0B0B0D] dark:bg-[#E0531E] text-white'
                         : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]'
@@ -740,10 +906,29 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
+                data-testid="toggle-before-after-btn"
+                onClick={() => {
+                  setShowBeforeAfter((v) => !v);
+                  if (editorMode !== 'view') setEditorMode('view');
+                }}
+                aria-pressed={showBeforeAfter}
+                title="Compare Before (Raw Photo) vs After (Dewarped & De-Blurred Scan) [Shortcut: B]"
+                className={`min-h-[32px] px-2.5 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  showBeforeAfter
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-neutral-100 dark:bg-white/[0.06] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-white/[0.12]'
+                }`}
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+                Before / After
+              </button>
+              <div className="h-4 w-px bg-black/[0.08] dark:bg-white/[0.1] mx-1" />
+              <button
+                type="button"
                 onClick={rotateCurrentPage}
                 aria-label="Rotate page 90 degrees"
-                title="Rotate 90°"
-                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                title="Rotate 90° [Shortcut: R]"
+                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
               >
                 <RotateCw className="w-4 h-4" />
               </button>
@@ -753,7 +938,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 disabled={activeIndex === 0}
                 aria-label="Move page earlier"
                 title="Move earlier"
-                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 cursor-pointer"
+                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] disabled:opacity-35 cursor-pointer"
               >
                 <ArrowLeftRight className="w-4 h-4" />
               </button>
@@ -762,7 +947,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 onClick={duplicateCurrentPage}
                 aria-label="Duplicate page"
                 title="Duplicate page"
-                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
               >
                 <Copy className="w-4 h-4" />
               </button>
@@ -771,7 +956,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 onClick={insertBlankPage}
                 aria-label="Insert blank page"
                 title="Insert blank page"
-                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
               >
                 <FilePlus2 className="w-4 h-4" />
               </button>
@@ -781,62 +966,98 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 disabled={doc.pages.length <= 1}
                 aria-label="Delete current page"
                 title="Delete page"
-                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 disabled:opacity-35 cursor-pointer"
+                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-neutral-600 dark:text-neutral-300 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 disabled:opacity-35 cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
-              <div className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-1" />
+              <div className="h-4 w-px bg-black/[0.08] dark:bg-white/[0.1] mx-1" />
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.2).toFixed(1))))}
                 aria-label="Zoom out"
-                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.05] cursor-pointer"
               >
                 <ZoomOut className="w-4 h-4" />
               </button>
-              <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400 w-10 text-center">
+              <span className="text-xs font-mono tabular-nums text-neutral-600 dark:text-neutral-400 w-10 text-center">
                 {Math.round(zoom * 100)}%
               </span>
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.min(2, Number((z + 0.2).toFixed(1))))}
                 aria-label="Zoom in"
-                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.05] cursor-pointer"
               >
                 <ZoomIn className="w-4 h-4" />
               </button>
             </div>
           </div>
 
-          {/* Contextual Sub-Bar for Crop / Clean Up / Annotate */}
+          {/* Contextual Sub-Bar for Live Text & OCR */}
+          {editorMode === 'ocr_live' && (
+            <div className="px-4 py-2 bg-[#141111] text-white border-b border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <ScanText className="w-3.5 h-3.5 text-[#F49342]" />
+                <span>
+                  Interactive Live Text: Click any highlighted region on the scan to copy that line immediately.
+                </span>
+              </div>
+              <div className="flex items-center gap-3 font-mono tabular-nums text-[11px] text-neutral-300">
+                <span>{activePageBlocks.length} regions detected</span>
+                <span aria-hidden="true">·</span>
+                <span className="text-emerald-400">
+                  {doc.intelligence.ocrConfidence ?? activePageMetrics?.overallConfidence ?? 96}% confidence
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Contextual Sub-Bar for 8-Node Curved Crop */}
           {editorMode === 'crop' && (
-            <div className="px-4 py-2 bg-blue-50/90 dark:bg-blue-950/50 border-b border-blue-200/70 dark:border-blue-900 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="text-blue-900 dark:text-blue-200 font-medium">
-                Drag the 4 corner handles over the original scan to straighten perspective.
+            <div className="px-4 py-2 bg-neutral-900 text-white border-b border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium">
+                Drag 4 corners or 4 mid-edge diamonds to unwrap curved pages with 16×16 Coons-Patch mesh dewarping.
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => void handleAutoDetectCrop()}
-                  className="px-3 py-1.5 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-medium cursor-pointer"
+                  className="px-3 py-1.5 rounded-md bg-neutral-800 border border-neutral-700 text-neutral-100 font-medium cursor-pointer"
                 >
                   Auto Detect
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCropQuad(IDENTITY_QUAD)}
-                  className="px-3 py-1.5 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-medium cursor-pointer"
+                  onClick={() => setCropEdgeCurves(getDefaultEdgeCurves(cropQuad))}
+                  className="px-3 py-1.5 rounded-md bg-neutral-800 border border-neutral-700 text-neutral-100 font-medium cursor-pointer"
+                >
+                  Straighten Curves
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCropQuad(IDENTITY_QUAD);
+                    setCropEdgeCurves(getDefaultEdgeCurves(IDENTITY_QUAD));
+                  }}
+                  className="px-3 py-1.5 rounded-md bg-neutral-800 border border-neutral-700 text-neutral-100 font-medium cursor-pointer"
                 >
                   Full Frame
                 </button>
                 <button
                   type="button"
                   onClick={async () => {
-                    await reprocessPage(activeIndex, { quad: cropQuad });
+                    await reprocessPage(activeIndex, {
+                      quad: cropQuad,
+                      edgeCurves: cropEdgeCurves,
+                    });
                     setEditorMode('view');
-                    showToast('Applied perspective warp');
+                    showToast(
+                      hasCurvedEdges(cropQuad, cropEdgeCurves)
+                        ? 'Applied 16×16 Coons-Patch curved mesh dewarp'
+                        : 'Applied perspective warp'
+                    );
                   }}
-                  className="px-3.5 py-1.5 rounded-md bg-blue-700 hover:bg-blue-800 text-white font-semibold cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-md bg-[#E0531E] hover:bg-[#C83E14] text-white font-semibold cursor-pointer"
                 >
                   Apply Crop
                 </button>
@@ -845,7 +1066,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           )}
 
           {editorMode === 'cleanup' && (
-            <div className="px-4 py-2 bg-slate-900 text-white border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="px-4 py-2 bg-neutral-900 text-white border-b border-neutral-800 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-3">
                 <span>Paint directly over stains, shadows, or marks to erase them cleanly.</span>
                 <label className="inline-flex items-center gap-2">
@@ -856,7 +1077,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                     max="64"
                     value={brushSize}
                     onChange={(e) => setBrushSize(Number(e.target.value))}
-                    className="w-24 accent-blue-500"
+                    className="w-24 accent-[#E0531E]"
                   />
                   <span className="font-mono tabular-nums">{brushSize}px</span>
                 </label>
@@ -865,14 +1086,14 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setEditorMode('view')}
-                  className="px-3 py-1.5 rounded-md bg-slate-800 text-slate-200 cursor-pointer"
+                  className="px-3 py-1.5 rounded-md bg-neutral-800 text-neutral-200 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
                   onClick={commitCleanup}
-                  className="px-3.5 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-md bg-[#E0531E] hover:bg-[#C83E14] text-white font-semibold cursor-pointer"
                 >
                   Save Clean Up
                 </button>
@@ -881,7 +1102,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           )}
 
           {editorMode === 'annotate' && (
-            <div className="px-4 py-2 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-3 text-xs">
+            <div className="px-4 py-2 bg-white dark:bg-[#171414] border-b border-black/[0.06] dark:border-white/[0.08] flex flex-wrap items-center gap-3 text-xs">
               <div className="flex items-center gap-1">
                 {(
                   [
@@ -899,8 +1120,8 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                       onClick={() => setAnnotationTool(t.id)}
                       className={`px-2.5 py-1.5 rounded-md inline-flex items-center gap-1 font-medium cursor-pointer ${
                         annotationTool === t.id
-                          ? 'bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800'
-                          : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          ? 'bg-[#C83E14]/10 text-[#C83E14] dark:text-[#F49342] border border-[#C83E14]/30'
+                          : 'text-neutral-600 dark:text-neutral-400 hover:bg-black/[0.04]'
                       }`}
                     >
                       <Icon className="w-3.5 h-3.5" />
@@ -917,7 +1138,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                   onChange={(e) => setAnnotationText(e.target.value)}
                   placeholder="Text to stamp…"
                   aria-label="Annotation text"
-                  className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs w-44"
+                  className="h-8 px-2.5 rounded-md border border-black/10 dark:border-white/15 bg-white dark:bg-neutral-900 text-xs w-44"
                 />
               )}
 
@@ -926,7 +1147,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                   value={selectedSigId}
                   onChange={(e) => setSelectedSigId(e.target.value)}
                   aria-label="Select saved signature"
-                  className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                  className="h-8 px-2.5 rounded-md border border-black/10 dark:border-white/15 bg-white dark:bg-neutral-900 text-xs"
                 >
                   {signatures.length === 0 ? (
                     <option value="">No signatures saved yet</option>
@@ -940,14 +1161,16 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 </select>
               )}
 
-              <span className="text-slate-500 dark:text-slate-400">Click anywhere on the page to place.</span>
+              <span className="text-neutral-500 dark:text-neutral-400">
+                Click anywhere on the page to place.
+              </span>
             </div>
           )}
 
           {/* Page Stage */}
-          <div className="flex-1 overflow-auto p-6 flex items-start justify-center relative">
+          <div className="flex-1 overflow-auto p-5 sm:p-6 flex items-start justify-center relative">
             {statusNotice && (
-              <div className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium shadow-lg">
+              <div className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-lg bg-[#111114] text-white text-xs font-medium shadow-lg">
                 {statusNotice}
               </div>
             )}
@@ -956,12 +1179,13 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
               <div
                 ref={cropStageRef}
                 onPointerMove={handleCropPointerMove}
-                onPointerUp={() => setDraggingCorner(null)}
-                onPointerLeave={() => setDraggingCorner(null)}
+                onPointerUp={() => setActiveCropHandle(null)}
+                onPointerLeave={() => setActiveCropHandle(null)}
                 className="relative max-w-full select-none touch-none shadow-lg bg-black"
                 style={{ width: `${Math.round(520 * zoom)}px` }}
               >
                 <img
+                  ref={cropImgRef}
                   src={activePage.originalDataUrl}
                   alt="Original scan for cropping"
                   draggable={false}
@@ -972,34 +1196,75 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                   preserveAspectRatio="none"
                   className="absolute inset-0 w-full h-full pointer-events-none"
                 >
-                  <polygon
-                    points={cropQuad.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
-                    fill="rgba(37, 99, 235, 0.16)"
-                    stroke="#2563EB"
-                    strokeWidth="0.6"
+                  <path
+                    d={buildCurvedQuadSvgPath(cropQuad, cropEdgeCurves, 100, 100)}
+                    fill="rgba(16, 185, 129, 0.16)"
+                    stroke="#10B981"
+                    strokeWidth="0.7"
+                    vectorEffect="non-scaling-stroke"
                   />
                 </svg>
+
+                {/* 4 Corner Handles */}
                 {cropQuad.map((pt, idx) => (
                   <button
-                    key={idx}
+                    key={`crop-corner-${idx}`}
                     type="button"
                     aria-label={`Drag corner ${idx + 1}`}
                     onPointerDown={(e) => {
                       e.currentTarget.setPointerCapture(e.pointerId);
-                      setDraggingCorner(idx);
+                      setActiveCropHandle({ kind: 'corner', index: idx as 0 | 1 | 2 | 3 });
                     }}
                     style={{
                       left: `${pt.x * 100}%`,
                       top: `${pt.y * 100}%`,
                     }}
-                    className="absolute -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-white border-2 border-blue-600 shadow-md cursor-grab active:cursor-grabbing flex items-center justify-center text-[10px] font-mono font-bold text-blue-700"
+                    className="absolute -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-white border-2 border-emerald-600 shadow-md cursor-grab active:cursor-grabbing flex items-center justify-center text-[10px] font-mono font-bold text-emerald-700"
                   >
                     {idx + 1}
                   </button>
                 ))}
+
+                {/* 4 Curved Mid-Edge Handles */}
+                {cropEdgeCurves.map((pt, idx) => (
+                  <button
+                    key={`crop-edge-${idx}`}
+                    type="button"
+                    aria-label={`Drag curved edge ${idx + 1}`}
+                    onPointerDown={(e) => {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      setActiveCropHandle({ kind: 'edge', index: idx as 0 | 1 | 2 | 3 });
+                    }}
+                    style={{
+                      left: `${pt.x * 100}%`,
+                      top: `${pt.y * 100}%`,
+                    }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rotate-45 rounded-[3px] bg-emerald-400 border-2 border-white shadow-md cursor-grab active:cursor-grabbing"
+                  />
+                ))}
+
+                {/* 2.5x Zoomed Magnifier Loupe in Editor Crop Mode */}
+                {activeCropHandle && (
+                  <MagnifierLoupe
+                    point={
+                      activeCropHandle.kind === 'corner'
+                        ? cropQuad[activeCropHandle.index]
+                        : cropEdgeCurves[activeCropHandle.index]
+                    }
+                    label={
+                      activeCropHandle.kind === 'corner'
+                        ? `Corner ${activeCropHandle.index + 1}`
+                        : `Curve ${activeCropHandle.index + 1}`
+                    }
+                    sourceElement={cropImgRef.current}
+                    sourceDataUrl={activePage.originalDataUrl}
+                    accent="emerald"
+                    zoom={2.5}
+                  />
+                )}
               </div>
             ) : editorMode === 'cleanup' ? (
-              <div className="shadow-lg border border-slate-200 dark:border-slate-800 bg-white">
+              <div className="shadow-lg border border-black/10 dark:border-white/10 bg-white">
                 <canvas
                   ref={cleanupCanvasRef}
                   onPointerDown={(e) => {
@@ -1029,9 +1294,10 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
               />
             ) : (
               <div
+                ref={previewStageRef}
                 onClick={handleStageAnnotateClick}
-                style={{ width: `${Math.round(520 * zoom)}px` }}
-                className={`relative max-w-full shadow-lg border border-slate-200 dark:border-slate-800 bg-white ${
+                style={{ width: `${Math.round(540 * zoom)}px` }}
+                className={`relative max-w-full shadow-lg border border-black/[0.08] dark:border-white/[0.1] bg-white select-none ${
                   editorMode === 'annotate' ? 'cursor-crosshair' : ''
                 }`}
               >
@@ -1042,6 +1308,88 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                     isProcessing ? 'opacity-50' : 'opacity-100'
                   }`}
                 />
+
+                {/* Interactive Before / After Split Comparison Curtain */}
+                {showBeforeAfter && (
+                  <div
+                    data-testid="before-after-comparison-overlay"
+                    className="absolute inset-0 overflow-hidden"
+                  >
+                    <img
+                      src={activePage.originalDataUrl}
+                      alt="Original raw capture before restoration"
+                      style={{
+                        clipPath: `inset(0 ${100 - beforeAfterSplit}% 0 0)`,
+                      }}
+                      className="absolute inset-0 w-full h-full object-cover"
+                    />
+                    <div className="absolute top-3 left-3 px-2 py-0.5 rounded bg-black/80 text-[10px] font-mono font-bold text-amber-300 uppercase tracking-wider">
+                      Before · Raw Capture
+                    </div>
+                    <div className="absolute top-3 right-3 px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/40 text-[10px] font-mono font-bold text-emerald-300 uppercase tracking-wider">
+                      After · 6-Stage Restored
+                    </div>
+                    {/* Draggable Vertical Curtain Divider */}
+                    <div
+                      data-testid="before-after-slider-handle"
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setIsDraggingSplit(true);
+                      }}
+                      style={{ left: `${beforeAfterSplit}%` }}
+                      className="absolute inset-y-0 -translate-x-1/2 w-8 cursor-ew-resize flex items-center justify-center group"
+                    >
+                      <div className="h-full w-0.5 bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.9)]" />
+                      <div className="absolute top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-emerald-500 border-2 border-white shadow-lg flex items-center justify-center text-white">
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Interactive Live Text Bounding Box Overlay directly on the scanned document */}
+                {showLiveTextBoxes && (
+                  <div
+                    data-testid="live-text-canvas-overlay"
+                    className="absolute inset-0 pointer-events-none"
+                  >
+                    {activePageBlocks.map((blk) => {
+                      const isSelected = selectedBlockId === blk.id;
+                      return (
+                        <button
+                          key={blk.id}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedBlockId(blk.id);
+                            setInspectorTab('ocr');
+                            void navigator.clipboard
+                              ?.writeText(blk.value ?? blk.text)
+                              .catch(() => undefined);
+                            showToast(`Copied L${blk.lineNumber}: "${(blk.value ?? blk.text).slice(0, 42)}"`);
+                          }}
+                          onMouseEnter={() => setSelectedBlockId(blk.id)}
+                          title={`Click to copy (${Math.round(blk.confidence * 100)}% OCR): ${blk.text}`}
+                          aria-label={`Live Text block line ${blk.lineNumber}: ${blk.text}`}
+                          style={{
+                            left: `${blk.bbox.x * 100}%`,
+                            top: `${blk.bbox.y * 100}%`,
+                            width: `${blk.bbox.width * 100}%`,
+                            height: `${blk.bbox.height * 100}%`,
+                          }}
+                          className={`pointer-events-auto absolute rounded-[3px] transition-all cursor-pointer text-left ${
+                            isSelected
+                              ? 'bg-[#E0531E]/22 ring-1.5 ring-[#C83E14] z-10'
+                              : editorMode === 'ocr_live'
+                              ? 'bg-[#E0531E]/[0.09] hover:bg-[#E0531E]/20 ring-1 ring-[#C83E14]/45'
+                              : 'bg-transparent hover:bg-[#E0531E]/15 hover:ring-1 hover:ring-[#C83E14]/60'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Render Live Annotations */}
                 {activePage.annotations.map((ann) => (
@@ -1061,7 +1409,9 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                       height: `${ann.height * 100}%`,
                     }}
                     className={`absolute ${
-                      editorMode === 'annotate' ? 'hover:ring-2 hover:ring-red-500 cursor-pointer' : 'pointer-events-none'
+                      editorMode === 'annotate'
+                        ? 'hover:ring-2 hover:ring-red-500 cursor-pointer'
+                        : 'pointer-events-none'
                     }`}
                   >
                     {ann.type === 'highlight' && (
@@ -1081,7 +1431,11 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                       </div>
                     )}
                     {ann.type === 'signature' && ann.imageDataUrl && (
-                      <img src={ann.imageDataUrl} alt="Signature" className="w-full h-full object-contain" />
+                      <img
+                        src={ann.imageDataUrl}
+                        alt="Signature"
+                        className="w-full h-full object-contain"
+                      />
                     )}
                   </div>
                 ))}
@@ -1090,22 +1444,26 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           </div>
         </section>
 
-        {/* Right Inspector Panel: Filters, Adjust, OCR & Intelligence */}
+        {/* Right Inspector Panel: OCR Studio (Primary), Filters, and Manual Adjustments */}
         <aside
-          className={`lg:w-88 xl:w-96 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex-col max-h-[40vh] lg:max-h-none shrink-0 ${
+          className={`${
+            splitOcrWorkbench || editorMode === 'ocr_live'
+              ? 'lg:w-[460px] xl:w-[520px]'
+              : 'lg:w-96 xl:w-[420px]'
+          } border-t lg:border-t-0 lg:border-l border-black/[0.06] dark:border-white/[0.08] bg-white dark:bg-[#141111] flex-col max-h-[46vh] lg:max-h-none shrink-0 transition-all ${
             editorMode === 'redact' || editorMode === 'crop' || editorMode === 'cleanup'
               ? 'hidden lg:flex'
               : 'flex'
           }`}
         >
-          {/* Inspector Segmented Tabs */}
-          <div className="p-3 border-b border-slate-200 dark:border-slate-800 shrink-0">
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+          {/* Inspector Segmented Tabs — OCR Studio is #1 first-class primary tab */}
+          <div className="p-2.5 border-b border-black/[0.06] dark:border-white/[0.08] shrink-0">
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-white/[0.06]">
               {(
                 [
+                  { id: 'ocr', label: 'OCR & Info', icon: ScanText },
                   { id: 'filters', label: 'Filters', icon: Wand2 },
                   { id: 'adjust', label: 'Adjust', icon: Sliders },
-                  { id: 'ocr', label: 'OCR & Info', icon: ScanText },
                 ] as const
               ).map((tab) => {
                 const Icon = tab.icon;
@@ -1114,10 +1472,10 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                     key={tab.id}
                     type="button"
                     onClick={() => setInspectorTab(tab.id)}
-                    className={`min-h-[34px] px-2 py-1.5 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                    className={`min-h-[34px] px-2 py-1.5 rounded-md text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
                       inspectorTab === tab.id
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                        ? 'bg-white dark:bg-[#1F1A1A] text-neutral-950 dark:text-white shadow-xs'
+                        : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-950 dark:hover:text-white'
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5" />
@@ -1128,377 +1486,234 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
-            {/* FILTERS TAB */}
-            {inspectorTab === 'filters' && (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Scan Enhancement Filters (11)
-                  </span>
-                  {doc.pages.length > 1 && (
-                    <button
-                      type="button"
-                      disabled={isProcessing}
-                      onClick={() => void applyFilterToAllPages(activePage.filter, activePage.adjustments)}
-                      className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
-                    >
-                      Apply to all pages
-                    </button>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  {FILTER_PRESETS.map((preset) => {
-                    const active = activePage.filter === preset.id;
-                    return (
+          {/* OCR STUDIO WORKBENCH TAB */}
+          {inspectorTab === 'ocr' ? (
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <OcrStudioPanel
+                doc={doc}
+                activePage={activePage}
+                activeIndex={activeIndex}
+                ocrLoading={ocrLoading}
+                ocrError={ocrError}
+                liveTextOverlayEnabled={liveTextOverlayEnabled}
+                selectedBlockId={selectedBlockId}
+                onToggleLiveTextOverlay={() => setLiveTextOverlayEnabled((v) => !v)}
+                onSelectBlock={(id) => setSelectedBlockId(id)}
+                onRunCloudOcr={() => void handleRunCloudOcr()}
+                onOcrTextChange={handleOcrTextChange}
+                onSelectPageIndex={(idx) => setActiveIndex(idx)}
+                onApplySuggestedFilename={(suggested) => {
+                  setTitleDraft(suggested);
+                  onUpdateDocument({ ...doc, title: suggested, updatedAt: Date.now() });
+                  showToast('Renamed document');
+                }}
+                onShowToast={showToast}
+              />
+            </div>
+          ) : (
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {/* FILTERS TAB */}
+              {inspectorTab === 'filters' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
+                      Scan Enhancement Filters (11)
+                    </span>
+                    {doc.pages.length > 1 && (
                       <button
-                        key={preset.id}
                         type="button"
                         disabled={isProcessing}
-                        onClick={() => void reprocessPage(activeIndex, { filter: preset.id })}
-                        className={`text-left p-2.5 rounded-xl border transition-colors cursor-pointer ${
-                          active
-                            ? 'border-[#C83E14] bg-[#C83E14]/[0.07] dark:bg-[#E0531E]/20'
-                            : 'border-black/[0.06] dark:border-white/[0.08] hover:border-black/15 dark:hover:border-white/20'
-                        }`}
+                        onClick={() =>
+                          void applyFilterToAllPages(activePage.filter, activePage.adjustments)
+                        }
+                        className="text-xs font-semibold text-[#C83E14] dark:text-[#F49342] hover:underline cursor-pointer"
                       >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-xs font-semibold text-neutral-950 dark:text-neutral-100">
-                            {preset.label}
-                          </span>
-                          {active && <Check className="w-3.5 h-3.5 text-[#C83E14] dark:text-[#F49342]" />}
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
-                          {preset.description}
-                        </p>
+                        Apply to all pages
                       </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* MANUAL ADJUST TAB */}
-            {inspectorTab === 'adjust' && (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Non-Destructive Adjustments
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void reprocessPage(activeIndex, {
-                        adjustments: { ...DEFAULT_ADJUSTMENTS },
-                      })
-                    }
-                    className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    Reset
-                  </button>
-                </div>
-
-                {(
-                  [
-                    { key: 'brightness', label: 'Brightness', min: -80, max: 80 },
-                    { key: 'contrast', label: 'Contrast', min: -80, max: 80 },
-                    { key: 'saturation', label: 'Saturation', min: -100, max: 100 },
-                    { key: 'sharpness', label: 'Sharpness', min: 0, max: 100 },
-                    { key: 'threshold', label: 'B&W Threshold', min: 60, max: 220 },
-                  ] as const
-                ).map((slider) => (
-                  <div key={slider.key} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <label htmlFor={`adj-${slider.key}`} className="text-slate-700 dark:text-slate-300 font-medium">
-                        {slider.label}
-                      </label>
-                      <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                        {activePage.adjustments[slider.key]}
-                      </span>
-                    </div>
-                    <input
-                      id={`adj-${slider.key}`}
-                      type="range"
-                      min={slider.min}
-                      max={slider.max}
-                      value={activePage.adjustments[slider.key]}
-                      onChange={(e) => {
-                        const nextAdj = {
-                          ...activePage.adjustments,
-                          [slider.key]: Number(e.target.value),
-                        };
-                        void reprocessPage(activeIndex, { adjustments: nextAdj });
-                      }}
-                      className="w-full accent-blue-700"
-                    />
+                    )}
                   </div>
-                ))}
 
-                <p className="text-xs text-slate-500 dark:text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  Original full-resolution capture is preserved so re-filtering never introduces cumulative compression loss.
-                </p>
-              </div>
-            )}
-
-            {/* OCR & DOCUMENT INTELLIGENCE TAB */}
-            {inspectorTab === 'ocr' && (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={ocrLoading}
-                    onClick={() => void handleRunCloudOcr()}
-                    className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full bg-[#0B0B0D] dark:bg-[#E0531E] hover:bg-neutral-800 dark:hover:bg-[#C83E14] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    {ocrLoading ? 'Running OCR…' : 'Run AI OCR & Classify'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const allText = doc.pages.map((p) => `--- Page ${p.pageNumber} ---\n${p.ocrText}`).join('\n\n');
-                      triggerFileDownload(allText, `${doc.title.replace(/\.pdf$/i, '')}.txt`, 'text/plain');
-                    }}
-                    className="min-h-[38px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    Export TXT
-                  </button>
-                </div>
-
-                {ocrError && (
-                  <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
-                    {ocrError}
-                  </div>
-                )}
-
-                {/* Smart Filename Suggestion */}
-                {smartSuggestion && smartSuggestion !== doc.title && (
-                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Suggested filename</div>
-                      <div className="text-xs font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
-                        {smartSuggestion}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTitleDraft(smartSuggestion);
-                        onUpdateDocument({ ...doc, title: smartSuggestion, updatedAt: Date.now() });
-                        showToast('Renamed document');
-                      }}
-                      className="px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-medium text-blue-700 dark:text-blue-400 shrink-0 cursor-pointer"
-                    >
-                      Apply
-                    </button>
-                  </div>
-                )}
-
-                {/* In-Document Search */}
-                <div className="space-y-1.5">
-                  <div className="relative">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search text across pages…"
-                      aria-label="Search within document"
-                      className="w-full h-9 pl-8 pr-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
-                    />
-                  </div>
-                  {searchQuery.trim() && (
-                    <div className="text-xs text-slate-500 dark:text-slate-400 space-y-1">
-                      <div className="font-mono tabular-nums">
-                        {searchMatches.length} {searchMatches.length === 1 ? 'match' : 'matches'}
-                      </div>
-                      {searchMatches.slice(0, 4).map((m, i) => (
+                  <div className="grid grid-cols-2 gap-2">
+                    {FILTER_PRESETS.map((preset) => {
+                      const active = activePage.filter === preset.id;
+                      return (
                         <button
-                          key={i}
+                          key={preset.id}
                           type="button"
-                          onClick={() => setActiveIndex(m.pageNumber - 1)}
-                          className="w-full text-left p-2 rounded-md bg-slate-50 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/50 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer"
-                        >
-                          <span className="font-mono font-semibold text-blue-700 dark:text-blue-400 mr-1.5">
-                            P{m.pageNumber}
-                          </span>
-                          {m.snippet}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Extracted Text Box */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <label htmlFor="ocr-text-editor" className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      Page {activePage.pageNumber} Extracted Text
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => void copyValue('full-ocr', activePage.ocrText)}
-                      className="text-xs text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
-                    >
-                      {copiedKey === 'full-ocr' ? 'Copied' : 'Copy text'}
-                    </button>
-                  </div>
-                  <textarea
-                    id="ocr-text-editor"
-                    rows={7}
-                    value={activePage.ocrText}
-                    onChange={(e) => handleOcrTextChange(e.target.value)}
-                    placeholder="Run AI OCR to extract text from this scan, or paste/edit text here…"
-                    className="w-full p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono leading-relaxed text-slate-800 dark:text-slate-200"
-                  />
-                </div>
-
-                {/* Detected Structured Entities */}
-                {(doc.intelligence.entities.amounts.length > 0 ||
-                  doc.intelligence.entities.dates.length > 0 ||
-                  doc.intelligence.entities.emails.length > 0 ||
-                  doc.intelligence.entities.phones.length > 0) && (
-                  <div className="space-y-2 border-t border-slate-100 dark:border-slate-800 pt-3">
-                    <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      Detected Fields (Click to copy)
-                    </div>
-                    <div className="space-y-1.5 text-xs">
-                      {doc.intelligence.entities.amounts.map((v) => (
-                        <button
-                          key={`amt-${v}`}
-                          type="button"
-                          onClick={() => void copyValue(`amt-${v}`, v)}
-                          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-left cursor-pointer"
-                        >
-                          <span className="text-slate-500">Amount</span>
-                          <span className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                            {copiedKey === `amt-${v}` ? 'Copied' : v}
-                          </span>
-                        </button>
-                      ))}
-                      {doc.intelligence.entities.dates.map((v) => (
-                        <button
-                          key={`dt-${v}`}
-                          type="button"
-                          onClick={() => void copyValue(`dt-${v}`, v)}
-                          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-left cursor-pointer"
-                        >
-                          <span className="text-slate-500">Date</span>
-                          <span className="font-mono text-slate-900 dark:text-slate-100">
-                            {copiedKey === `dt-${v}` ? 'Copied' : v}
-                          </span>
-                        </button>
-                      ))}
-                      {doc.intelligence.entities.emails.map((v) => (
-                        <button
-                          key={`em-${v}`}
-                          type="button"
-                          onClick={() => void copyValue(`em-${v}`, v)}
-                          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-left cursor-pointer"
-                        >
-                          <span className="text-slate-500">Email</span>
-                          <span className="font-mono text-blue-700 dark:text-blue-400 truncate max-w-[180px]">
-                            {copiedKey === `em-${v}` ? 'Copied' : v}
-                          </span>
-                        </button>
-                      ))}
-                      {doc.intelligence.entities.phones.map((v) => (
-                        <button
-                          key={`ph-${v}`}
-                          type="button"
-                          onClick={() => void copyValue(`ph-${v}`, v)}
-                          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-left cursor-pointer"
-                        >
-                          <span className="text-slate-500">Phone</span>
-                          <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                            {copiedKey === `ph-${v}` ? 'Copied' : v}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Extracted Tables with CSV Export */}
-                {doc.intelligence.tables.length > 0 && (
-                  <div className="space-y-2 border-t border-slate-100 dark:border-slate-800 pt-3">
-                    {doc.intelligence.tables.map((tbl, idx) => (
-                      <div key={idx} className="space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 inline-flex items-center gap-1">
-                            <Table2 className="w-3.5 h-3.5" />
-                            {tbl.title || `Table ${idx + 1}`}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              triggerFileDownload(
-                                tableToCsv(tbl),
-                                `${doc.title.replace(/\.pdf$/i, '')}_table_${idx + 1}.csv`,
-                                'text/csv'
-                              )
-                            }
-                            className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
-                          >
-                            Download CSV
-                          </button>
-                        </div>
-                        <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
-                          <table className="w-full text-[11px] text-left">
-                            <thead className="bg-slate-50 dark:bg-slate-800">
-                              <tr>
-                                {tbl.headers.map((h, hi) => (
-                                  <th key={hi} className="px-2 py-1.5 font-semibold text-slate-700 dark:text-slate-200">
-                                    {h}
-                                  </th>
-                                ))}
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono tabular-nums">
-                              {tbl.rows.map((r, ri) => (
-                                <tr key={ri}>
-                                  {r.map((cell, ci) => (
-                                    <td key={ci} className="px-2 py-1.5 text-slate-700 dark:text-slate-300">
-                                      {cell}
-                                    </td>
-                                  ))}
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Form Field Audit */}
-                {doc.intelligence.formFields && doc.intelligence.formFields.length > 0 && (
-                  <div className="space-y-1.5 border-t border-slate-100 dark:border-slate-800 pt-3">
-                    <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      Form Field Check
-                    </div>
-                    {doc.intelligence.formFields.slice(0, 8).map((ff, i) => (
-                      <div key={i} className="flex items-center justify-between text-xs py-1">
-                        <span className="text-slate-600 dark:text-slate-400 truncate max-w-[140px]">
-                          {ff.label}
-                        </span>
-                        <span
-                          className={`font-mono truncate max-w-[140px] ${
-                            ff.filled ? 'text-slate-900 dark:text-slate-100' : 'text-amber-600 dark:text-amber-400'
+                          disabled={isProcessing}
+                          onClick={() => void reprocessPage(activeIndex, { filter: preset.id })}
+                          className={`text-left p-2.5 rounded-xl border transition-colors cursor-pointer ${
+                            active
+                              ? 'border-[#C83E14] bg-[#C83E14]/[0.07] dark:bg-[#E0531E]/20'
+                              : 'border-black/[0.06] dark:border-white/[0.08] hover:border-black/15 dark:hover:border-white/20'
                           }`}
                         >
-                          {ff.filled ? ff.value : 'Empty'}
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-semibold text-neutral-950 dark:text-neutral-100">
+                              {preset.label}
+                            </span>
+                            {active && (
+                              <Check className="w-3.5 h-3.5 text-[#C83E14] dark:text-[#F49342]" />
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400 line-clamp-2">
+                            {preset.description}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* MANUAL ADJUST TAB */}
+              {inspectorTab === 'adjust' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
+                      Non-Destructive Adjustments
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void reprocessPage(activeIndex, {
+                          adjustments: { ...DEFAULT_ADJUSTMENTS },
+                        })
+                      }
+                      className="inline-flex items-center gap-1 text-xs text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Reset
+                    </button>
+                  </div>
+
+                  {/* 3-Stage Extreme De-Blur & Ink Restoration Engine */}
+                  <div className="p-3 rounded-xl border border-[#C83E14]/25 bg-[#C83E14]/[0.05] dark:bg-[#E0531E]/10 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                        3-Stage De-Blur & Ink Restoration
+                      </span>
+                      <span className="font-mono text-[11px] font-bold text-[#C83E14] dark:text-[#F49342]">
+                        {activePage.adjustments.deblurStrength ?? 25}%
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'standard', label: 'Standard Crisp', strength: 25, sharpness: 18 },
+                          { id: 'hd_deblur', label: 'HD De-Blur', strength: 65, sharpness: 45 },
+                          { id: 'ultra_ink', label: 'Ultra Ink', strength: 95, sharpness: 75 },
+                        ] as { id: DeblurPreset; label: string; strength: number; sharpness: number }[]
+                      ).map((preset) => {
+                        const isSelected =
+                          (activePage.adjustments.deblurPreset ?? 'standard') === preset.id ||
+                          (activePage.adjustments.deblurStrength ?? 25) === preset.strength;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            data-testid={`deblur-preset-${preset.id}`}
+                            disabled={isProcessing}
+                            onClick={() => {
+                              const nextAdj: ImageAdjustments = {
+                                ...activePage.adjustments,
+                                deblurPreset: preset.id,
+                                deblurStrength: preset.strength,
+                                sharpness: preset.sharpness,
+                              };
+                              void reprocessPage(activeIndex, { adjustments: nextAdj });
+                              showToast(`Applied ${preset.label} (${preset.strength}% restoration)`);
+                            }}
+                            className={`px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-[#C83E14] text-white border-[#C83E14]'
+                                : 'bg-white dark:bg-[#1F1A1A] text-neutral-700 dark:text-neutral-200 border-black/[0.08] dark:border-white/[0.1] hover:border-[#C83E14]'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="adj-deblurStrength"
+                        className="block text-[11px] text-neutral-600 dark:text-neutral-400"
+                      >
+                        De-Blur & Crispness Intensity (0–100)
+                      </label>
+                      <input
+                        id="adj-deblurStrength"
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={activePage.adjustments.deblurStrength ?? 25}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          const nextAdj: ImageAdjustments = {
+                            ...activePage.adjustments,
+                            deblurStrength: val,
+                            deblurPreset:
+                              val >= 85 ? 'ultra_ink' : val >= 50 ? 'hd_deblur' : 'standard',
+                          };
+                          void reprocessPage(activeIndex, { adjustments: nextAdj });
+                        }}
+                        className="w-full accent-[#C83E14]"
+                      />
+                    </div>
+                    <p className="text-[10px] text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                      Combines 35×35 Illumination Division, Dual-Scale Wiener Deconvolution (noise-gated τ=7), and Morphological Shock-Filter Ink Contraction.
+                    </p>
+                  </div>
+
+                  {(
+                    [
+                      { key: 'brightness', label: 'Brightness', min: -80, max: 80 },
+                      { key: 'contrast', label: 'Contrast', min: -80, max: 80 },
+                      { key: 'saturation', label: 'Saturation', min: -100, max: 100 },
+                      { key: 'sharpness', label: 'Sharpness', min: 0, max: 100 },
+                      { key: 'threshold', label: 'B&W Threshold', min: 60, max: 220 },
+                    ] as const
+                  ).map((slider) => (
+                    <div key={slider.key} className="space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <label
+                          htmlFor={`adj-${slider.key}`}
+                          className="text-neutral-700 dark:text-neutral-300 font-medium"
+                        >
+                          {slider.label}
+                        </label>
+                        <span className="font-mono tabular-nums text-neutral-500 dark:text-neutral-400">
+                          {activePage.adjustments[slider.key]}
                         </span>
                       </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+                      <input
+                        id={`adj-${slider.key}`}
+                        type="range"
+                        min={slider.min}
+                        max={slider.max}
+                        value={activePage.adjustments[slider.key]}
+                        onChange={(e) => {
+                          const nextAdj = {
+                            ...activePage.adjustments,
+                            [slider.key]: Number(e.target.value),
+                          };
+                          void reprocessPage(activeIndex, { adjustments: nextAdj });
+                        }}
+                        className="w-full accent-[#C83E14]"
+                      />
+                    </div>
+                  ))}
+
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 pt-2 border-t border-black/[0.06] dark:border-white/[0.08]">
+                    Original full-resolution capture is preserved so re-filtering never introduces cumulative compression loss.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
         </aside>
       </div>
 

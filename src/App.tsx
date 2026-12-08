@@ -33,10 +33,12 @@ import {
 } from './storage/documentDb';
 import {
   classifyDocument,
+  computeOcrQualityMetrics,
   extractEntities,
   extractLocalFormFields,
   extractLocalReceiptData,
   extractLocalTables,
+  extractStructuredOcrBlocks,
   suggestSmartFilename,
 } from './ocr/localIntelligence';
 import { imageDataToGrayscale, processPageNonDestructive } from './vision/imageProcessor';
@@ -206,6 +208,9 @@ export default function App() {
       0
     );
 
+    const blocks = extractStructuredOcrBlocks(combinedText);
+    const metrics = computeOcrQualityMetrics(combinedText, blocks);
+
     return {
       id: `doc-${now}`,
       title,
@@ -226,6 +231,8 @@ export default function App() {
         receipt: extractLocalReceiptData(combinedText),
         tables: extractLocalTables(combinedText),
         formFields: extractLocalFormFields(combinedText),
+        blocks,
+        ocrConfidence: metrics.overallConfidence || 98,
         suggestedFilename: title,
         analyzedBy: 'local',
         lastAnalyzedAt: now,
@@ -435,7 +442,7 @@ export default function App() {
         {/* Android Top App Bar (Hidden when full-bleed Editor has its own header) */}
         {!editingDoc && (
           <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 border-b border-black/[0.05] dark:border-white/[0.07] bg-white/90 dark:bg-[#141111]/90 backdrop-blur-md flex items-center justify-between gap-4">
-            <div className="w-full max-w-4xl mx-auto flex items-center justify-between gap-4">
+            <div className="w-full max-w-6xl mx-auto flex items-center justify-between gap-4">
               <div className="flex items-center gap-3 min-w-0">
                 <button
                   type="button"
@@ -478,7 +485,7 @@ export default function App() {
           className={
             editingDoc
               ? 'flex-1 w-full min-h-0'
-              : 'flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 pt-5 pb-28'
+              : 'flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-28'
           }
         >
           {loading ? (

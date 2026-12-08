@@ -6,6 +6,7 @@ import type {
   PdfQualityPreset,
   ScanPage,
 } from '../types/document';
+import { PROXY_MAX_DIM, processPageNonDestructive } from '../vision/imageProcessor';
 
 export interface PdfMetadataInfo {
   title: string;
@@ -115,6 +116,9 @@ async function reencodeDataUrlAsJpeg(
   }
 
   const jpegUrl = canvas.toDataURL('image/jpeg', quality);
+  // Immediately release canvas backing store RAM before decoding the next page in a large batch
+  canvas.width = 0;
+  canvas.height = 0;
   const bin = atob(jpegUrl.split(',')[1]);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) {
@@ -152,8 +156,8 @@ function sanitizePdfText(text: string): string {
 
 /**
  * Generates a real, standards-compliant PDF binary from a NOVA SCAN DocumentRecord.
- * Supports page sizes, compression, invisible searchable OCR text layers,
- * headers/footers, page numbers, diagonal watermarks, and flattened annotations/signatures.
+ * Streams one page at a time, releasing canvas buffers immediately and yielding to the event loop
+ * so 50-100 page batches never spike memory or freeze the UI.
  */
 export async function buildPdfFromDocument(
   docRecord: DocumentRecord,
@@ -175,9 +179,32 @@ export async function buildPdfFromDocument(
   const pagesToExport: ScanPage[] = docRecord.pages;
 
   for (let idx = 0; idx < pagesToExport.length; idx++) {
+    if (idx > 0 && idx % 3 === 0) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
     const scanPage = pagesToExport[idx];
+    let sourceDataUrl = scanPage.processedDataUrl || scanPage.originalDataUrl;
+    if (
+      typeof document !== 'undefined' &&
+      comp.maxDim > PROXY_MAX_DIM &&
+      Math.max(scanPage.width || 0, scanPage.height || 0) <= PROXY_MAX_DIM &&
+      scanPage.originalDataUrl
+    ) {
+      try {
+        const fullRender = await processPageNonDestructive(scanPage.originalDataUrl, {
+          quad: scanPage.quad,
+          rotation: scanPage.rotation,
+          filter: scanPage.filter,
+          adjustments: scanPage.adjustments,
+          tier: 'full',
+        });
+        sourceDataUrl = fullRender.dataUrl;
+      } catch {
+        // Fall back to existing processedDataUrl if full render fails
+      }
+    }
     const encoded = await reencodeDataUrlAsJpeg(
-      scanPage.processedDataUrl || scanPage.originalDataUrl,
+      sourceDataUrl,
       comp.maxDim,
       comp.jpegQuality
     );

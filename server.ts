@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { SlidingWindowRateLimiter } from './src/server/rateLimiter.ts';
+import { AiResponseCache } from './src/server/aiCache.ts';
 import { verifyGooglePlaySubscription } from './src/server/playBillingVerifier.ts';
 import { renderPrivacyPolicyHtml, renderTermsOfServiceHtml } from './src/server/legalPages.ts';
 
@@ -12,15 +13,17 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const MODEL = 'gemini-4-hydrogen';
+const MODEL = 'gemini-3.1-flash-lite';
+const FALLBACK_MODELS = [MODEL, 'gemini-3.5-flash-lite'];
 const APP_VERSION = '1.0.0';
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const MAX_IMAGE_BASE64_BYTES = 15 * 1024 * 1024;
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
-const aiRateLimitPerMin = Math.max(5, Number(process.env.AI_RATE_LIMIT_PER_MIN || 30));
+const aiRateLimitPerMin = Math.max(5, Number(process.env.AI_RATE_LIMIT_PER_MIN || 60));
 const aiLimiter = new SlidingWindowRateLimiter(aiRateLimitPerMin, 60_000);
 const billingLimiter = new SlidingWindowRateLimiter(20, 60_000);
+const aiCache = new AiResponseCache(250, 15 * 60_000);
 
 function getClientIp(req: express.Request): string {
   const forwarded = req.headers['x-forwarded-for'];
@@ -45,22 +48,41 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+async function executeWithModelFallback<T>(
+  runner: (modelName: string) => Promise<T>
+): Promise<{ result: T; modelUsed: string }> {
   let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const transient =
-        msg.includes('503') ||
-        msg.includes('429') ||
-        msg.includes('RESOURCE_EXHAUSTED') ||
-        msg.includes('UNAVAILABLE') ||
-        msg.includes('ECONNRESET');
-      if (!transient || attempt === maxAttempts) break;
-      await new Promise((r) => setTimeout(r, 800 * attempt));
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < FALLBACK_MODELS.length; i++) {
+      const candidateModel = FALLBACK_MODELS[i];
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race<T>([
+          runner(candidateModel),
+          new Promise<T>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('503_MODEL_TIMEOUT')), 4500);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        return { result, modelUsed: candidateModel };
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const rateOrBusy =
+          msg.includes('429') ||
+          msg.includes('503') ||
+          msg.includes('RESOURCE_EXHAUSTED') ||
+          msg.includes('UNAVAILABLE') ||
+          msg.includes('NOT_FOUND') ||
+          msg.includes('404') ||
+          msg.includes('ECONNRESET');
+        if (!rateOrBusy) {
+          throw err;
+        }
+        const backoff = 220 + Math.floor(Math.random() * 180);
+        await new Promise((r) => setTimeout(r, backoff));
+      }
     }
   }
   throw lastError;
@@ -215,6 +237,7 @@ async function createServer() {
       model: MODEL,
       aiConfigured: Boolean(process.env.GEMINI_API_KEY),
       playBillingConfigured: Boolean(process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON?.trim()),
+      aiCache: aiCache.stats(),
       androidProjectFiles: androidFiles.length,
       endpoints: [
         'GET /api/health',
@@ -295,12 +318,19 @@ async function createServer() {
         return;
       }
 
-      const ai = getAiClient();
       const img = parseDataUrl(imageDataUrl);
+      const cacheKey = AiResponseCache.hashKey('ocr', `${img.mimeType}:${img.data}`);
+      const cached = aiCache.get<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        res.setHeader('X-AI-Cache', 'HIT');
+        res.json(cached);
+        return;
+      }
 
-      const response = await withRetry(() =>
+      const ai = getAiClient();
+      const { result: response, modelUsed } = await executeWithModelFallback((modelName) =>
         ai.models.generateContent({
-          model: MODEL,
+          model: modelName,
           contents: {
             parts: [
               { inlineData: { mimeType: img.mimeType, data: img.data } },
@@ -319,6 +349,10 @@ async function createServer() {
               properties: {
                 extractedText: { type: Type.STRING },
                 language: { type: Type.STRING },
+                ocrConfidence: {
+                  type: Type.NUMBER,
+                  description: 'Overall OCR confidence score from 0 to 100',
+                },
                 docType: {
                   type: Type.STRING,
                   description:
@@ -379,7 +413,10 @@ async function createServer() {
         })
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+      aiCache.set(cacheKey, parsed);
+      res.setHeader('X-AI-Cache', 'MISS');
+      res.setHeader('X-AI-Model', modelUsed);
       res.json(parsed);
     } catch (err) {
       const { status, message } = formatErrorStatus(err);
@@ -396,11 +433,20 @@ async function createServer() {
         return;
       }
       const safeTitle = typeof title === 'string' ? title.slice(0, 200) : 'Untitled';
+      const clippedText = text.slice(0, 30_000);
+      const cacheKey = AiResponseCache.hashKey('summarize', { safeTitle, clippedText });
+      const cached = aiCache.get<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        res.setHeader('X-AI-Cache', 'HIT');
+        res.json(cached);
+        return;
+      }
+
       const ai = getAiClient();
-      const response = await withRetry(() =>
+      const { result: response, modelUsed } = await executeWithModelFallback((modelName) =>
         ai.models.generateContent({
-          model: MODEL,
-          contents: `Document Title: ${safeTitle}\n\nDocument Content:\n${text.slice(0, 30_000)}`,
+          model: modelName,
+          contents: `Document Title: ${safeTitle}\n\nDocument Content:\n${clippedText}`,
           config: {
             systemInstruction:
               'Summarize the document accurately based strictly on the provided text. Provide a concise executive summary, 3-5 key points, and concrete action items if present.',
@@ -416,7 +462,11 @@ async function createServer() {
           },
         })
       );
-      res.json(JSON.parse((response.text ?? '{}').trim()));
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+      aiCache.set(cacheKey, parsed);
+      res.setHeader('X-AI-Cache', 'MISS');
+      res.setHeader('X-AI-Model', modelUsed);
+      res.json(parsed);
     } catch (err) {
       const { status, message } = formatErrorStatus(err);
       res.status(status).json({ error: message });
@@ -432,11 +482,20 @@ async function createServer() {
         return;
       }
       const safeLang = targetLanguage.trim().slice(0, 64);
+      const clippedText = text.slice(0, 30_000);
+      const cacheKey = AiResponseCache.hashKey('translate', { safeLang, clippedText });
+      const cached = aiCache.get<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        res.setHeader('X-AI-Cache', 'HIT');
+        res.json(cached);
+        return;
+      }
+
       const ai = getAiClient();
-      const response = await withRetry(() =>
+      const { result: response, modelUsed } = await executeWithModelFallback((modelName) =>
         ai.models.generateContent({
-          model: MODEL,
-          contents: `Translate the following document text into ${safeLang}, preserving formatting, numbers, dates, and paragraph breaks:\n\n${text.slice(0, 30_000)}`,
+          model: modelName,
+          contents: `Translate the following document text into ${safeLang}, preserving formatting, numbers, dates, and paragraph breaks:\n\n${clippedText}`,
           config: {
             responseMimeType: 'application/json',
             responseSchema: {
@@ -449,7 +508,11 @@ async function createServer() {
           },
         })
       );
-      res.json(JSON.parse((response.text ?? '{}').trim()));
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+      aiCache.set(cacheKey, parsed);
+      res.setHeader('X-AI-Cache', 'MISS');
+      res.setHeader('X-AI-Model', modelUsed);
+      res.json(parsed);
     } catch (err) {
       const { status, message } = formatErrorStatus(err);
       res.status(status).json({ error: message });
@@ -460,25 +523,36 @@ async function createServer() {
   app.post('/api/ai/extract-table', async (req, res) => {
     try {
       const { text, imageDataUrl } = (req.body ?? {}) as { text?: unknown; imageDataUrl?: unknown };
-      const safeText = typeof text === 'string' ? text : '';
+      const safeText = typeof text === 'string' ? text.slice(0, 20_000) : '';
       const safeImage = typeof imageDataUrl === 'string' ? imageDataUrl : '';
       if (!safeText.trim() && !safeImage.trim()) {
         res.status(400).json({ error: 'Provide either document text or imageDataUrl to extract tables.' });
         return;
       }
-      const ai = getAiClient();
+
       const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+      let imgHashInput = '';
       if (safeImage.trim()) {
         const img = parseDataUrl(safeImage);
+        imgHashInput = `${img.mimeType}:${img.data}`;
         parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
       }
+      const cacheKey = AiResponseCache.hashKey('extract-table', { safeText, imgHashInput });
+      const cached = aiCache.get<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        res.setHeader('X-AI-Cache', 'HIT');
+        res.json(cached);
+        return;
+      }
+
+      const ai = getAiClient();
       parts.push({
-        text: `Extract all tabular data (line items, schedules, grids) from this document into clean spreadsheet-ready headers and rows.\n\nExtracted text context:\n${safeText.slice(0, 20_000)}`,
+        text: `Extract all tabular data (line items, schedules, grids) from this document into clean spreadsheet-ready headers and rows.\n\nExtracted text context:\n${safeText}`,
       });
 
-      const response = await withRetry(() =>
+      const { result: response, modelUsed } = await executeWithModelFallback((modelName) =>
         ai.models.generateContent({
-          model: MODEL,
+          model: modelName,
           contents: { parts },
           config: {
             responseMimeType: 'application/json',
@@ -504,7 +578,11 @@ async function createServer() {
           },
         })
       );
-      res.json(JSON.parse((response.text ?? '{"tables":[]}').trim()));
+      const parsed = JSON.parse((response.text ?? '{"tables":[]}').trim()) as Record<string, unknown>;
+      aiCache.set(cacheKey, parsed);
+      res.setHeader('X-AI-Cache', 'MISS');
+      res.setHeader('X-AI-Model', modelUsed);
+      res.json(parsed);
     } catch (err) {
       const { status, message } = formatErrorStatus(err);
       res.status(status).json({ error: message });
@@ -528,17 +606,26 @@ async function createServer() {
 
       const safeTitle = typeof documentTitle === 'string' ? documentTitle.slice(0, 200) : 'Scanned Document';
       const safeQuestion = question.trim().slice(0, 2000);
-      const ai = getAiClient();
+      const clippedDoc = documentText.slice(0, 30_000);
       const historyBlock = (Array.isArray(history) ? history : [])
         .slice(-6)
         .filter((m) => m && typeof m.text === 'string')
         .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.text).slice(0, 1000)}`)
         .join('\n');
 
-      const response = await withRetry(() =>
+      const cacheKey = AiResponseCache.hashKey('qa', { safeTitle, safeQuestion, clippedDoc, historyBlock });
+      const cached = aiCache.get<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        res.setHeader('X-AI-Cache', 'HIT');
+        res.json(cached);
+        return;
+      }
+
+      const ai = getAiClient();
+      const { result: response, modelUsed } = await executeWithModelFallback((modelName) =>
         ai.models.generateContent({
-          model: MODEL,
-          contents: `Document: ${safeTitle}\n\n---\n${documentText.slice(0, 30_000)}\n---\n\nConversation so far:\n${historyBlock || '(none)'}\n\nUser Question: ${safeQuestion}`,
+          model: modelName,
+          contents: `Document: ${safeTitle}\n\n---\n${clippedDoc}\n---\n\nConversation so far:\n${historyBlock || '(none)'}\n\nUser Question: ${safeQuestion}`,
           config: {
             systemInstruction:
               'Answer strictly using facts present in the provided scanned document. If information is missing from the document, clearly state that it is not found in the document. Also return up to 3 short verbatim quote snippets from the document supporting your answer.',
@@ -553,7 +640,11 @@ async function createServer() {
           },
         })
       );
-      res.json(JSON.parse((response.text ?? '{}').trim()));
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+      aiCache.set(cacheKey, parsed);
+      res.setHeader('X-AI-Cache', 'MISS');
+      res.setHeader('X-AI-Model', modelUsed);
+      res.json(parsed);
     } catch (err) {
       const { status, message } = formatErrorStatus(err);
       res.status(status).json({ error: message });

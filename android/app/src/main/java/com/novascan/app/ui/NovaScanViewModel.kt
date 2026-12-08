@@ -41,24 +41,29 @@ import com.novascan.app.security.KeystoreVaultManager
 import com.novascan.app.vision.FormFillStampSpec
 import com.novascan.app.vision.IdAndBookLayoutEngine
 import com.novascan.app.vision.NormalizedRedactionBox
+import com.novascan.app.vision.OpenCvImageProcessor
 import com.novascan.app.vision.RedactionAndFormEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
 import javax.inject.Inject
 
+@OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class NovaScanViewModel @Inject constructor(
     @ApplicationContext private val appContext: Context,
     private val repository: DocumentRepository,
     private val settingsDataStore: SettingsDataStore,
+    private val imageProcessor: OpenCvImageProcessor,
     private val pdfEngine: NativePdfEngine,
     private val officeExporter: NativeOfficeExporter,
     private val idAndBookEngine: IdAndBookLayoutEngine,
@@ -72,6 +77,19 @@ class NovaScanViewModel @Inject constructor(
 
     val documents: StateFlow<List<DocumentWithPages>> = repository.observeDocuments()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    val ftsFilteredDocuments: StateFlow<List<DocumentWithPages>> = _searchQuery
+        .flatMapLatest { q ->
+            if (q.isBlank()) repository.observeDocuments() else repository.searchDocumentsFts(q)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
 
     val vaultEntries: StateFlow<List<VaultEntity>> = repository.observeVaultEntries()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -300,14 +318,19 @@ class NovaScanViewModel @Inject constructor(
         stampSignature: Boolean = false
     ) {
         viewModelScope.launch {
-            _busyMessage.value = "Building PDF…"
+            _busyMessage.value = "Building full-resolution PDF…"
             runCatching {
+                val exportDoc = if (options.quality.maxEdgePx > OpenCvImageProcessor.PROXY_MAX_DIMENSION) {
+                    repository.promoteDocumentPagesToFullResolution(doc.document.id) ?: doc
+                } else {
+                    doc
+                }
                 val pdfFile = pdfEngine.exportDocumentToPdf(
-                    docWithPages = doc,
+                    docWithPages = exportDoc,
                     options = options,
                     signatureBitmap = if (stampSignature) _savedSignature.value else null
                 )
-                sharePdfFile(activity, pdfFile, doc.document.title)
+                sharePdfFile(activity, pdfFile, exportDoc.document.title)
                 pdfFile.name
             }.onSuccess { name ->
                 _statusBanner.value = "Exported $name"
@@ -663,7 +686,7 @@ class NovaScanViewModel @Inject constructor(
                     "ocr" -> {
                         val pagePath = doc.orderedPages.firstOrNull()?.processedImagePath
                             ?: error("No page image available")
-                        val bytes = File(pagePath).readBytes()
+                        val bytes = imageProcessor.downscaleForCloudUpload(File(pagePath), maxDim = 1600, jpegQuality = 84)
                         val b64 = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
                         val res = apiService.runCloudOcr(CloudOcrRequest(b64))
                         settingsDataStore.incrementCloudOcrCalls()

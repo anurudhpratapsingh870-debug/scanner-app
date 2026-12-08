@@ -5,11 +5,14 @@ import {
   Flashlight,
   FlipHorizontal,
   ImagePlus,
+  Lock,
   RefreshCw,
   RotateCcw,
   ScanLine,
+  Sparkles,
   Timer,
   Trash2,
+  Unlock,
   X,
   ZoomIn,
 } from 'lucide-react';
@@ -17,19 +20,34 @@ import {
   DEFAULT_ADJUSTMENTS,
   type CaptureQualityMetrics,
   type FilterPreset,
+  type ImageAdjustments,
   type QuadPoints,
   type ScanPage,
 } from '../types/document';
 import {
   assessCaptureQuality,
+  buildCurvedQuadSvgPath,
   computeQuadStability,
   detectDocumentQuadFromGrayscale,
   FULL_FRAME_QUAD,
+  getDefaultEdgeCurves,
+  hasCurvedEdges,
 } from '../vision/perspective';
 import { imageDataToGrayscale, processPageNonDestructive } from '../vision/imageProcessor';
 import { composeTwoSideIdSheet, splitBookSpreadImage } from '../vision/idAndBookLayout';
 import { detectBarcodesInElement, parseQrPayload, type ParsedQrPayload } from '../vision/qrScanner';
-import { renderDeskCameraSampleCanvas } from '../storage/seedDocuments';
+import { QuadSmoother } from '../vision/quadSmoother';
+import {
+  clearBatchDraftPages,
+  loadBatchDraftPages,
+  saveBatchDraftPages,
+} from '../storage/batchDraftStore';
+import {
+  getDeskCameraSampleOcrText,
+  renderDeskCameraSampleCanvas,
+  type DeskStudioSampleVariant,
+} from '../storage/seedDocuments';
+import { MagnifierLoupe } from './MagnifierLoupe';
 
 interface CameraScannerModalProps {
   initialMode?: string;
@@ -41,6 +59,8 @@ interface CameraScannerModalProps {
 }
 
 const SCAN_MODES = ['Document', 'ID Card', 'Book Split', 'QR Code', 'Receipt', 'Form', 'Whiteboard', 'Business Card'] as const;
+const CORNER_LABELS = ['TL Corner', 'TR Corner', 'BR Corner', 'BL Corner'] as const;
+const EDGE_LABELS = ['Top Curve', 'Right Curve', 'Bottom Curve', 'Left Curve'] as const;
 
 export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   initialMode = 'Document',
@@ -51,6 +71,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   onCompleteCapture,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const studioImgRef = useRef<HTMLImageElement>(null);
+  const viewfinderRef = useRef<HTMLDivElement>(null);
   const analysisCanvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -64,12 +86,21 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [countdown, setCountdown] = useState<number | null>(null);
   const [autoCapture, setAutoCapture] = useState(autoCaptureDefault);
   const [scanMode, setScanMode] = useState<string>(initialMode);
-  const [studioSample, setStudioSample] = useState<'invoice' | 'receipt' | 'form'>(
+  const [studioSample, setStudioSample] = useState<DeskStudioSampleVariant>(
     initialMode === 'Receipt' ? 'receipt' : initialMode === 'Form' ? 'form' : 'invoice'
   );
   const [studioDataUrl, setStudioDataUrl] = useState<string>('');
 
   const [detectedQuad, setDetectedQuad] = useState<QuadPoints>(FULL_FRAME_QUAD);
+  const [detectedEdgeCurves, setDetectedEdgeCurves] = useState<QuadPoints>(() =>
+    getDefaultEdgeCurves(FULL_FRAME_QUAD)
+  );
+  const [isManualQuadLocked, setIsManualQuadLocked] = useState(false);
+  const [activeDragHandle, setActiveDragHandle] = useState<{
+    kind: 'corner' | 'edge';
+    index: 0 | 1 | 2 | 3;
+  } | null>(null);
+
   const [quadConfidence, setQuadConfidence] = useState(0);
   const [stabilityFrames, setStabilityFrames] = useState(0);
   const [quality, setQuality] = useState<CaptureQualityMetrics>({
@@ -91,13 +122,59 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [qrInputDraft, setQrInputDraft] = useState<string>('https://novascan.app/docs');
 
   const prevQuadRef = useRef<QuadPoints | null>(null);
+  const quadSmootherRef = useRef<QuadSmoother>(new QuadSmoother(0.34, 0.16));
+  const curveSmootherRef = useRef<QuadSmoother>(new QuadSmoother(0.34, 0.16));
+  const draftHydratedRef = useRef(false);
+
+  // Crash-safe batch draft recovery on mount
+  useEffect(() => {
+    if (draftHydratedRef.current) return;
+    draftHydratedRef.current = true;
+    const recovered = loadBatchDraftPages();
+    if (recovered.length > 0) {
+      const restoredPages: ScanPage[] = recovered.map((d, idx) => ({
+        id: d.id,
+        pageNumber: idx + 1,
+        originalDataUrl: d.originalDataUrl,
+        processedDataUrl: d.originalDataUrl,
+        width: 1120,
+        height: 1480,
+        quad: d.quad,
+        edgeCurves: getDefaultEdgeCurves(d.quad),
+        rotation: 0,
+        filter: defaultFilter,
+        adjustments: { ...DEFAULT_ADJUSTMENTS },
+        ocrText: '',
+        annotations: [],
+        createdAt: d.capturedAt,
+      }));
+      setCapturedPages(restoredPages);
+      setLimitNotice(`Recovered ${restoredPages.length} unsaved batch scan page(s) from last session.`);
+    }
+  }, [defaultFilter]);
+
+  // Persist captured batch pages incrementally page-by-page for crash recovery
+  useEffect(() => {
+    if (!draftHydratedRef.current) return;
+    saveBatchDraftPages(
+      capturedPages.map((p) => ({
+        id: p.id,
+        originalDataUrl: p.processedDataUrl || p.originalDataUrl,
+        quad: p.quad,
+        capturedAt: p.createdAt,
+      }))
+    );
+  }, [capturedPages]);
 
   // Render Studio desk sample when in Studio mode
   useEffect(() => {
     const sample = renderDeskCameraSampleCanvas(studioSample);
     setStudioDataUrl(sample);
+    quadSmootherRef.current.reset();
+    curveSmootherRef.current.reset();
+    setIsManualQuadLocked(false);
 
-    // Run real Sobel edge detection on the studio sample image
+    // Run real Sobel edge + curved mid-edge contour detection on the studio sample image
     const img = new Image();
     img.onload = () => {
       const c = document.createElement('canvas');
@@ -111,13 +188,76 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const id = ctx.getImageData(0, 0, w, h);
       const gray = imageDataToGrayscale(id.data, w, h);
       const det = detectDocumentQuadFromGrayscale(gray, w, h);
+      const smoothed = quadSmootherRef.current.update(det.quad);
+      const smoothedCurves = curveSmootherRef.current.update(det.edgeCurves);
       const qual = assessCaptureQuality(gray, w, h);
-      setDetectedQuad(det.quad);
+      setDetectedQuad(smoothed);
+      setDetectedEdgeCurves(smoothedCurves);
       setQuadConfidence(det.confidence);
       setQuality(qual);
     };
     img.src = sample;
   }, [studioSample]);
+
+  // Pointer drag handler for pre-capture 8-handle manual edge & curve correction
+  useEffect(() => {
+    if (!activeDragHandle) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (!viewfinderRef.current) return;
+      const rect = viewfinderRef.current.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / rect.width));
+      const y = Math.max(0.02, Math.min(0.98, (e.clientY - rect.top) / rect.height));
+
+      if (activeDragHandle.kind === 'corner') {
+        const idx = activeDragHandle.index;
+        setDetectedQuad((prevQuad) => {
+          const oldCorner = prevQuad[idx];
+          const nextQuad = prevQuad.map((p, i) => (i === idx ? { x, y } : p)) as QuadPoints;
+          // Shift adjacent mid-edge control nodes proportionally so curves stay smooth when corners move
+          setDetectedEdgeCurves((prevCurves) => {
+            const dx = (x - oldCorner.x) * 0.5;
+            const dy = (y - oldCorner.y) * 0.5;
+            const prevEdgeIdx = (idx + 3) % 4;
+            const nextEdgeIdx = idx;
+            return prevCurves.map((c, eIdx) => {
+              if (eIdx === prevEdgeIdx || eIdx === nextEdgeIdx) {
+                return {
+                  x: Math.max(0.02, Math.min(0.98, c.x + dx)),
+                  y: Math.max(0.02, Math.min(0.98, c.y + dy)),
+                };
+              }
+              return c;
+            }) as QuadPoints;
+          });
+          return nextQuad;
+        });
+      } else {
+        const idx = activeDragHandle.index;
+        setDetectedEdgeCurves((prevCurves) =>
+          prevCurves.map((p, i) => (i === idx ? { x, y } : p)) as QuadPoints
+        );
+      }
+    };
+
+    const handlePointerUp = () => {
+      setActiveDragHandle(null);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [activeDragHandle]);
+
+  const handleResumeAutoCrop = () => {
+    setIsManualQuadLocked(false);
+    setStabilityFrames(0);
+    setDetectedEdgeCurves(getDefaultEdgeCurves(detectedQuad));
+  };
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -228,13 +368,28 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           ? 'color'
           : defaultFilter;
 
+      // Auto-trigger 3-Stage HD De-Blur Restoration when capture sharpness is below 48
+      const autoTriggerHdDeblur = quality.sharpnessScore < 48;
+      const captureAdjustments: ImageAdjustments = autoTriggerHdDeblur
+        ? {
+            ...DEFAULT_ADJUSTMENTS,
+            sharpness: 45,
+            deblurStrength: 65,
+            deblurPreset: 'hd_deblur',
+          }
+        : { ...DEFAULT_ADJUSTMENTS };
+
       const processed = await processPageNonDestructive(fullResDataUrl, {
         quad: detectedQuad,
+        edgeCurves: detectedEdgeCurves,
         rotation: 0,
         filter: filterToApply,
-        adjustments: { ...DEFAULT_ADJUSTMENTS },
+        adjustments: captureAdjustments,
         maxDim: 1500,
       });
+
+      const instantOcrText =
+        sourceMode === 'studio' ? getDeskCameraSampleOcrText(studioSample) : '';
 
       // ID Card Two-Side Mode: capture Front then Back, compose printable A4 sheet
       if (scanMode === 'ID Card') {
@@ -255,10 +410,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           width: composed.width,
           height: composed.height,
           quad: FULL_FRAME_QUAD,
+          edgeCurves: getDefaultEdgeCurves(FULL_FRAME_QUAD),
           rotation: 0,
           filter: 'original',
-          adjustments: { ...DEFAULT_ADJUSTMENTS },
-          ocrText: '',
+          adjustments: captureAdjustments,
+          ocrText: instantOcrText || 'TWO-SIDE ID VERIFICATION SHEET\nFront & Back Aligned on A4',
           annotations: [],
           createdAt: Date.now(),
         };
@@ -280,10 +436,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           width: split.left.width,
           height: split.left.height,
           quad: FULL_FRAME_QUAD,
+          edgeCurves: getDefaultEdgeCurves(FULL_FRAME_QUAD),
           rotation: 0,
           filter: filterToApply,
-          adjustments: { ...DEFAULT_ADJUSTMENTS },
-          ocrText: '',
+          adjustments: captureAdjustments,
+          ocrText: instantOcrText ? `${instantOcrText}\n(Left Spread Page)` : '',
           annotations: [],
           createdAt: nowTs,
         };
@@ -295,10 +452,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           width: split.right.width,
           height: split.right.height,
           quad: FULL_FRAME_QUAD,
+          edgeCurves: getDefaultEdgeCurves(FULL_FRAME_QUAD),
           rotation: 0,
           filter: filterToApply,
-          adjustments: { ...DEFAULT_ADJUSTMENTS },
-          ocrText: '',
+          adjustments: captureAdjustments,
+          ocrText: instantOcrText ? `${instantOcrText}\n(Right Spread Page)` : '',
           annotations: [],
           createdAt: nowTs + 1,
         };
@@ -315,16 +473,22 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         width: processed.width,
         height: processed.height,
         quad: detectedQuad,
+        edgeCurves: detectedEdgeCurves,
         rotation: 0,
         filter: filterToApply,
-        adjustments: { ...DEFAULT_ADJUSTMENTS },
-        ocrText: '',
+        adjustments: captureAdjustments,
+        ocrText: instantOcrText,
         annotations: [],
         createdAt: Date.now(),
       };
 
       setCapturedPages((prev) => [...prev, newPage]);
       setStabilityFrames(0);
+      if (autoTriggerHdDeblur) {
+        setLimitNotice('Low sharpness (<48) detected — auto-applied 3-Stage HD De-Blur Restoration.');
+      } else if (hasCurvedEdges(detectedQuad, detectedEdgeCurves)) {
+        setLimitNotice('Curved page borders unwrapped via 16×16 Coons-Patch Mesh Dewarp.');
+      }
     } finally {
       setIsProcessingShot(false);
     }
@@ -332,13 +496,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     batchPageLimit,
     capturedPages.length,
     defaultFilter,
+    detectedEdgeCurves,
     detectedQuad,
     isProcessingShot,
     pendingIdFront,
     qrInputDraft,
+    quality.sharpnessScore,
     scanMode,
     sourceMode,
     studioDataUrl,
+    studioSample,
     zoom,
   ]);
 
@@ -363,29 +530,38 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
       const det = detectDocumentQuadFromGrayscale(gray, w, h);
       const qual = assessCaptureQuality(gray, w, h);
-      const stability = computeQuadStability(prevQuadRef.current, det.quad);
-      prevQuadRef.current = det.quad;
-
-      setDetectedQuad(det.quad);
       setQuadConfidence(det.confidence);
       setQuality(qual);
 
-      if (autoCapture && det.confidence > 0.65 && qual.verdict === 'ready' && stability > 0.8) {
-        setStabilityFrames((f) => {
-          const next = f + 1;
-          if (next >= 6) {
-            void captureCurrentFrame();
-            return 0;
-          }
-          return next;
-        });
+      // Only update frame corners/curves and auto-capture countdown when user hasn't manually locked handles
+      if (!isManualQuadLocked && !activeDragHandle) {
+        const smoothed = quadSmootherRef.current.update(det.quad);
+        const smoothedCurves = curveSmootherRef.current.update(det.edgeCurves);
+        const stability = computeQuadStability(prevQuadRef.current, smoothed);
+        prevQuadRef.current = smoothed;
+
+        setDetectedQuad(smoothed);
+        setDetectedEdgeCurves(smoothedCurves);
+
+        if (autoCapture && det.confidence > 0.65 && qual.verdict === 'ready' && stability > 0.8) {
+          setStabilityFrames((f) => {
+            const next = f + 1;
+            if (next >= 6) {
+              void captureCurrentFrame();
+              return 0;
+            }
+            return next;
+          });
+        } else {
+          setStabilityFrames(0);
+        }
       } else {
         setStabilityFrames(0);
       }
     }, 280);
 
     return () => window.clearInterval(interval);
-  }, [autoCapture, captureCurrentFrame, sourceMode]);
+  }, [activeDragHandle, autoCapture, captureCurrentFrame, isManualQuadLocked, sourceMode]);
 
   const handleShutterClick = () => {
     if (timerSec === 0) {
@@ -441,18 +617,32 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         c.height = ah;
         const ctx = c.getContext('2d', { willReadFrequently: true });
         let quad = FULL_FRAME_QUAD;
+        let edgeCurves = getDefaultEdgeCurves(FULL_FRAME_QUAD);
+        let autoDeblur = false;
         if (ctx) {
           ctx.drawImage(img, 0, 0, aw, ah);
           const gray = imageDataToGrayscale(ctx.getImageData(0, 0, aw, ah).data, aw, ah);
           const det = detectDocumentQuadFromGrayscale(gray, aw, ah);
-          if (det.confidence > 0.5) quad = det.quad;
+          const qual = assessCaptureQuality(gray, aw, ah);
+          if (det.confidence > 0.5) {
+            quad = det.quad;
+            edgeCurves = det.edgeCurves;
+          }
+          if (qual.sharpnessScore < 48) {
+            autoDeblur = true;
+          }
         }
+
+        const adjustments: ImageAdjustments = autoDeblur
+          ? { ...DEFAULT_ADJUSTMENTS, sharpness: 45, deblurStrength: 65, deblurPreset: 'hd_deblur' }
+          : { ...DEFAULT_ADJUSTMENTS };
 
         const processed = await processPageNonDestructive(dataUrl, {
           quad,
+          edgeCurves,
           rotation: 0,
           filter: defaultFilter,
-          adjustments: { ...DEFAULT_ADJUSTMENTS },
+          adjustments,
           maxDim: 1500,
         });
 
@@ -464,9 +654,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           width: processed.width,
           height: processed.height,
           quad,
+          edgeCurves,
           rotation: 0,
           filter: defaultFilter,
-          adjustments: { ...DEFAULT_ADJUSTMENTS },
+          adjustments,
           ocrText: '',
           annotations: [],
           createdAt: Date.now(),
@@ -485,7 +676,21 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     );
   };
 
-  const quadPolygonPoints = detectedQuad.map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(' ');
+  const isHighConfidenceLock = quadConfidence >= 0.65;
+  const isCurvedBorderActive = hasCurvedEdges(detectedQuad, detectedEdgeCurves);
+  const curvedSvgPath = buildCurvedQuadSvgPath(detectedQuad, detectedEdgeCurves, 100, 100);
+  const activeLoupePoint =
+    activeDragHandle === null
+      ? null
+      : activeDragHandle.kind === 'corner'
+      ? detectedQuad[activeDragHandle.index]
+      : detectedEdgeCurves[activeDragHandle.index];
+  const activeLoupeLabel =
+    activeDragHandle === null
+      ? ''
+      : activeDragHandle.kind === 'corner'
+      ? CORNER_LABELS[activeDragHandle.index]
+      : EDGE_LABELS[activeDragHandle.index];
 
   return (
     <div
@@ -567,7 +772,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             onClick={() => setAutoCapture((v) => !v)}
             className={`px-2.5 h-8 rounded-full text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
               autoCapture
-                ? 'bg-[#D4471A]/25 text-[#F2913D] border border-[#D4471A]/50'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50'
                 : 'text-zinc-400 hover:bg-white/10 border border-white/10'
             }`}
           >
@@ -585,29 +790,47 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         )}
 
         {sourceMode === 'studio' && (
-          <div className="mb-3 flex items-center gap-1.5">
+          <div className="mb-2.5 flex flex-wrap items-center justify-center gap-1.5">
             <span className="text-xs text-zinc-400">Sample Sheet:</span>
-            {(['invoice', 'receipt', 'form'] as const).map((sample) => (
+            {(['invoice', 'receipt', 'form', 'contract', 'notes'] as const).map((sample) => (
               <button
                 key={sample}
                 type="button"
                 onClick={() => setStudioSample(sample)}
-                className={`px-3 py-1 rounded-full text-xs font-medium capitalize transition-colors cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md text-xs font-medium capitalize transition-colors cursor-pointer ${
                   studioSample === sample
-                    ? 'bg-white/15 text-white border border-white/20'
+                    ? 'bg-white/15 text-white border border-white/25'
                     : 'text-zinc-400 hover:text-white'
                 }`}
               >
                 {sample}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => {
+                setIsManualQuadLocked(true);
+                const defaults = getDefaultEdgeCurves(detectedQuad);
+                setDetectedEdgeCurves([
+                  { x: defaults[0].x, y: Math.max(0.03, defaults[0].y - 0.045) },
+                  { x: Math.min(0.97, defaults[1].x + 0.025), y: defaults[1].y },
+                  { x: defaults[2].x, y: Math.max(0.05, defaults[2].y - 0.04) },
+                  { x: Math.max(0.03, defaults[3].x - 0.02), y: defaults[3].y },
+                ]);
+              }}
+              className="ml-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25 transition-colors cursor-pointer inline-flex items-center gap-1"
+            >
+              <Sparkles className="w-3 h-3" />
+              Test Curved Border
+            </button>
           </div>
         )}
 
         {/* Viewfinder Frame */}
         <div
+          ref={viewfinderRef}
           data-testid="scanner-viewfinder"
-          className="relative w-full max-w-[420px] aspect-[3/4] max-h-[56vh] rounded-3xl overflow-hidden border border-white/10 bg-black shadow-2xl"
+          className="relative w-full max-w-[420px] aspect-[3/4] max-h-[55vh] rounded-2xl overflow-hidden border border-white/15 bg-black shadow-2xl select-none touch-none"
         >
           {sourceMode === 'camera' ? (
             <video
@@ -620,6 +843,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           ) : (
             studioDataUrl && (
               <img
+                ref={studioImgRef}
                 src={studioDataUrl}
                 alt="Desk camera preview"
                 style={{ transform: `scale(${zoom})` }}
@@ -628,36 +852,134 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             )
           )}
 
-          {/* Real-Time Detected Document Quad Overlay */}
-          <svg
-            viewBox="0 0 100 100"
-            preserveAspectRatio="none"
-            className="absolute inset-0 w-full h-full pointer-events-none"
-          >
-            <polygon
-              points={quadPolygonPoints}
-              fill="rgba(212, 71, 26, 0.16)"
-              stroke="#F2913D"
-              strokeWidth="0.7"
-              vectorEffect="non-scaling-stroke"
-            />
-            {detectedQuad.map((pt, i) => (
-              <circle
-                key={i}
-                cx={pt.x * 100}
-                cy={pt.y * 100}
-                r="1.9"
-                fill="#FFFFFF"
-                stroke="#D4471A"
-                strokeWidth="0.7"
+          {/* Real-Time Auto-Crop Animated Edge Glow & 8-Node Quadratic Bezier Boundary */}
+          {scanMode !== 'QR Code' && (
+            <svg
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+              className="absolute inset-0 w-full h-full pointer-events-none"
+            >
+              {/* Outer Animated Confidence Glow Halo */}
+              <path
+                d={curvedSvgPath}
+                fill="none"
+                stroke={isHighConfidenceLock ? '#34D399' : '#F49342'}
+                strokeWidth="2.6"
+                strokeOpacity="0.45"
+                vectorEffect="non-scaling-stroke"
+                className="animate-pulse"
               />
-            ))}
-          </svg>
+              {/* Crisp Primary Bezier Document Boundary */}
+              <path
+                d={curvedSvgPath}
+                fill={
+                  isHighConfidenceLock
+                    ? 'rgba(16, 185, 129, 0.14)'
+                    : 'rgba(224, 83, 30, 0.14)'
+                }
+                stroke={isHighConfidenceLock ? '#10B981' : '#E0531E'}
+                strokeWidth="0.95"
+                vectorEffect="non-scaling-stroke"
+              />
+              {/* Internal 4x4 Coons-Patch Dewarp Grid Preview when curved edges are active */}
+              {isCurvedBorderActive && (
+                <g stroke={isHighConfidenceLock ? '#34D399' : '#F2913D'} strokeOpacity="0.28" strokeWidth="0.35" strokeDasharray="1.5 1.5">
+                  <line
+                    x1={detectedEdgeCurves[0].x * 100}
+                    y1={detectedEdgeCurves[0].y * 100}
+                    x2={detectedEdgeCurves[2].x * 100}
+                    y2={detectedEdgeCurves[2].y * 100}
+                  />
+                  <line
+                    x1={detectedEdgeCurves[3].x * 100}
+                    y1={detectedEdgeCurves[3].y * 100}
+                    x2={detectedEdgeCurves[1].x * 100}
+                    y2={detectedEdgeCurves[1].y * 100}
+                  />
+                </g>
+              )}
+            </svg>
+          )}
+
+          {/* Pre-Capture 8-Handle Interactive Edge-Correction Drag Interface (4 Corners + 4 Curved Mid-Edges) */}
+          {scanMode !== 'QR Code' && (
+            <>
+              {/* 4 Corner Handles */}
+              {detectedQuad.map((pt, i) => (
+                <button
+                  key={`corner-${i}`}
+                  type="button"
+                  data-testid={`pre-capture-corner-${i}`}
+                  aria-label={`Adjust ${CORNER_LABELS[i]}`}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsManualQuadLocked(true);
+                    setActiveDragHandle({ kind: 'corner', index: i as 0 | 1 | 2 | 3 });
+                  }}
+                  style={{
+                    left: `${pt.x * 100}%`,
+                    top: `${pt.y * 100}%`,
+                  }}
+                  className={`absolute -translate-x-1/2 -translate-y-1/2 w-6 h-6 rounded-full border-2 shadow-lg cursor-grab active:cursor-grabbing flex items-center justify-center transition-transform hover:scale-110 ${
+                    isHighConfidenceLock
+                      ? 'bg-white border-emerald-500 ring-4 ring-emerald-500/30'
+                      : 'bg-white border-[#E0531E] ring-4 ring-[#E0531E]/30'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      isHighConfidenceLock ? 'bg-emerald-500' : 'bg-[#E0531E]'
+                    }`}
+                  />
+                </button>
+              ))}
+
+              {/* 4 Curved Mid-Edge Handles */}
+              {detectedEdgeCurves.map((pt, i) => (
+                <button
+                  key={`edge-${i}`}
+                  type="button"
+                  data-testid={`pre-capture-edge-${i}`}
+                  aria-label={`Adjust ${EDGE_LABELS[i]}`}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsManualQuadLocked(true);
+                    setActiveDragHandle({ kind: 'edge', index: i as 0 | 1 | 2 | 3 });
+                  }}
+                  style={{
+                    left: `${pt.x * 100}%`,
+                    top: `${pt.y * 100}%`,
+                  }}
+                  className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rotate-45 rounded-[3px] border-2 shadow-md cursor-grab active:cursor-grabbing transition-transform hover:scale-125 ${
+                    isHighConfidenceLock
+                      ? 'bg-emerald-400 border-white ring-2 ring-emerald-500/40'
+                      : 'bg-[#F49342] border-white ring-2 ring-[#E0531E]/40'
+                  }`}
+                />
+              ))}
+            </>
+          )}
+
+          {/* 2.5x Precision Zoomed Magnifier Loupe during Pre-Capture Handle Drag */}
+          {activeDragHandle && activeLoupePoint && (
+            <MagnifierLoupe
+              point={activeLoupePoint}
+              label={activeLoupeLabel}
+              sourceElement={
+                sourceMode === 'camera' ? videoRef.current : studioImgRef.current
+              }
+              sourceDataUrl={sourceMode === 'studio' ? studioDataUrl : undefined}
+              accent={isHighConfidenceLock ? 'emerald' : 'ember'}
+              zoom={2.5}
+            />
+          )}
 
           {/* Book Spread Center Spine Guide */}
           {scanMode === 'Book Split' && (
             <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-0.5 border-l-2 border-dashed border-[#F2913D] pointer-events-none flex items-center justify-center">
-              <span className="px-2 py-0.5 rounded-full bg-black/80 text-[10px] font-mono text-[#F2913D] whitespace-nowrap">
+              <span className="px-2 py-0.5 rounded-md bg-black/80 text-[10px] font-mono text-[#F2913D] whitespace-nowrap">
                 Spine Split 50%
               </span>
             </div>
@@ -666,7 +988,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           {/* ID Card Two-Side Step Indicator */}
           {scanMode === 'ID Card' && (
             <div className="absolute bottom-3 inset-x-3 flex items-center justify-center pointer-events-none">
-              <span className="px-3 py-1 rounded-full bg-black/80 text-[11px] font-semibold text-[#F2913D] border border-[#F2913D]/40">
+              <span className="px-3 py-1 rounded-md bg-black/80 text-[11px] font-semibold text-[#F2913D] border border-[#F2913D]/40">
                 {pendingIdFront ? 'Step 2/2 · Capture BACK of ID' : 'Step 1/2 · Capture FRONT of ID'}
               </span>
             </div>
@@ -684,19 +1006,19 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                       value={qrInputDraft}
                       onChange={(e) => setQrInputDraft(e.target.value)}
                       aria-label="Test QR or barcode payload"
-                      className="flex-1 h-8 px-2.5 rounded-full bg-black/80 border border-white/20 text-[11px] text-white"
+                      className="flex-1 h-8 px-2.5 rounded-md bg-black/80 border border-white/20 text-[11px] text-white"
                     />
                     <button
                       type="button"
                       onClick={() => setQrResult(parseQrPayload(qrInputDraft))}
-                      className="px-3 h-8 rounded-full bg-[#D4471A] text-white text-[11px] font-semibold cursor-pointer"
+                      className="px-3 h-8 rounded-md bg-[#D4471A] text-white text-[11px] font-semibold cursor-pointer"
                     >
                       Decode
                     </button>
                   </div>
                 )}
                 {qrResult && (
-                  <div className="p-3 rounded-2xl bg-[#111114]/95 border border-[#F2913D]/40 text-left space-y-1">
+                  <div className="p-3 rounded-xl bg-[#111114]/95 border border-[#F2913D]/40 text-left space-y-1">
                     <div className="text-xs font-semibold text-[#F2913D]">{qrResult.title}</div>
                     <div className="text-[11px] text-zinc-200 break-all">{qrResult.details}</div>
                     {qrResult.safeActionUrl && (
@@ -722,20 +1044,68 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             </div>
           )}
 
-          {/* Quality & Edge Detection Readout */}
+          {/* Top Viewfinder HUD: Auto-Crop Lock Status & Manual Resume Button */}
           <div className="absolute top-3 inset-x-3 flex items-center justify-between gap-2 pointer-events-none">
-            <div className="px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-sm text-[11px] font-medium text-zinc-100">
-              {quality.message}
+            <div
+              data-testid="autocrop-status-badge"
+              className={`px-2.5 py-1 rounded-md backdrop-blur-md text-[11px] font-medium border flex items-center gap-1.5 ${
+                isHighConfidenceLock
+                  ? 'bg-emerald-950/85 border-emerald-500/50 text-emerald-200'
+                  : 'bg-black/80 border-[#E0531E]/50 text-amber-200'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isHighConfidenceLock ? 'bg-emerald-400 animate-pulse' : 'bg-[#E0531E]'
+                }`}
+              />
+              <span>
+                {isManualQuadLocked
+                  ? isCurvedBorderActive
+                    ? 'Curved Mesh Frame Locked'
+                    : 'Manual Frame Locked'
+                  : isHighConfidenceLock
+                  ? `Auto-Crop Ready · ${Math.round(quadConfidence * 100)}% Lock`
+                  : `${quality.message} (${Math.round(quadConfidence * 100)}%)`}
+              </span>
             </div>
-            <div className="px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-sm text-[11px] font-mono tabular-nums text-[#F2913D]">
-              {Math.round(quadConfidence * 100)}% edge
-            </div>
+
+            {isManualQuadLocked ? (
+              <button
+                type="button"
+                data-testid="resume-autocrop-btn"
+                onClick={handleResumeAutoCrop}
+                className="pointer-events-auto px-2.5 py-1 rounded-md bg-[#E0531E] hover:bg-[#C44415] text-white text-[11px] font-semibold shadow-lg inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Unlock className="w-3 h-3" />
+                Resume Auto
+              </button>
+            ) : (
+              <div className="px-2 py-1 rounded-md bg-black/75 backdrop-blur-sm text-[10px] font-mono text-zinc-300 flex items-center gap-1">
+                <Lock className="w-2.5 h-2.5 text-emerald-400" />
+                8-Node Drag Ready
+              </div>
+            )}
           </div>
 
-          {stabilityFrames > 0 && (
-            <div className="absolute bottom-3 inset-x-3 h-1 rounded-full bg-white/15 overflow-hidden">
+          {/* Bottom Viewfinder Guidance Strip */}
+          {scanMode !== 'QR Code' && (
+            <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between pointer-events-none">
+              <span className="px-2 py-0.5 rounded bg-black/70 text-[10px] text-zinc-300">
+                Drag 4 corners or 4 diamonds to curve-fit borders before snapshot
+              </span>
+              {isCurvedBorderActive && (
+                <span className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/40 text-[10px] font-mono text-emerald-300">
+                  16×16 Mesh Dewarp
+                </span>
+              )}
+            </div>
+          )}
+
+          {stabilityFrames > 0 && !isManualQuadLocked && (
+            <div className="absolute bottom-1 inset-x-3 h-1 rounded-full bg-white/15 overflow-hidden">
               <div
-                className="h-full bg-[#F2913D] transition-all duration-150"
+                className="h-full bg-emerald-400 transition-all duration-150"
                 style={{ width: `${Math.min(100, (stabilityFrames / 6) * 100)}%` }}
               />
             </div>
@@ -758,7 +1128,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               className="w-24 accent-[#D4471A]"
             />
           </label>
-          <span className="font-mono tabular-nums">Sharpness {quality.sharpnessScore}</span>
+          <span className="font-mono tabular-nums">
+            Sharpness {quality.sharpnessScore}{' '}
+            {quality.sharpnessScore < 48 ? '(Auto HD De-Blur Armed)' : '(Crisp)'}
+          </span>
           <span className="font-mono tabular-nums">Light {quality.meanBrightness}</span>
           {sourceMode === 'camera' && (
             <button
@@ -776,7 +1149,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         </div>
 
         {limitNotice && (
-          <div className="mt-2 text-xs text-[#F2913D] font-medium">{limitNotice}</div>
+          <div className="mt-2 text-xs text-emerald-400 font-medium">{limitNotice}</div>
         )}
       </div>
 
@@ -794,7 +1167,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 else if (m === 'Form') setStudioSample('form');
                 else setStudioSample('invoice');
               }}
-              className={`px-3 py-1 rounded-full text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 scanMode === m
                   ? 'bg-[#D4471A] text-white'
                   : 'text-zinc-400 hover:text-zinc-100'
@@ -834,7 +1207,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             <button
               type="button"
               onClick={() => setCapturedPages([])}
-              className="shrink-0 px-2.5 py-1.5 rounded-full text-xs text-zinc-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+              className="shrink-0 px-2.5 py-1.5 rounded-md text-xs text-zinc-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Retake all
@@ -847,7 +1220,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="min-w-[84px] min-h-[44px] px-3 py-2 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-xs font-medium text-zinc-100 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            className="min-w-[84px] min-h-[44px] px-3 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-xs font-medium text-zinc-100 inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <ImagePlus className="w-4 h-4" />
             Import
@@ -872,7 +1245,9 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             onClick={handleShutterClick}
             disabled={isProcessingShot}
             aria-label="Capture document page"
-            className="w-16 h-16 rounded-full border-4 border-[#F2913D] p-1 flex items-center justify-center hover:scale-[1.03] active:scale-95 transition-transform disabled:opacity-50 cursor-pointer shrink-0"
+            className={`w-16 h-16 rounded-full border-4 p-1 flex items-center justify-center hover:scale-[1.03] active:scale-95 transition-transform disabled:opacity-50 cursor-pointer shrink-0 ${
+              isHighConfidenceLock ? 'border-emerald-400' : 'border-[#F2913D]'
+            }`}
           >
             <span className="w-full h-full rounded-full bg-white flex items-center justify-center text-[#0B0B0D]">
               {isProcessingShot ? (
@@ -888,9 +1263,10 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             disabled={capturedPages.length === 0}
             onClick={() => {
               stopCamera();
+              clearBatchDraftPages();
               onCompleteCapture(capturedPages, scanMode);
             }}
-            className="min-w-[104px] min-h-[44px] px-4 py-2 rounded-full bg-[#D4471A] hover:bg-[#B83912] disabled:bg-white/[0.08] disabled:text-zinc-500 text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="min-w-[104px] min-h-[44px] px-4 py-2 rounded-xl bg-[#D4471A] hover:bg-[#B83912] disabled:bg-white/[0.08] disabled:text-zinc-500 text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             {capturedPages.length > 0 ? (
               <>

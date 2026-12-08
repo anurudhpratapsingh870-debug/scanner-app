@@ -82,15 +82,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const featureRows: { label: string; free: string; pro: string }[] = [
-    { label: 'Document scanning, 11 filters & QR scanner', free: 'Included', pro: 'Included' },
-    { label: 'ID Card Two-Side A4 & Book Spread Split', free: 'Included', pro: 'Included' },
-    { label: 'Export to Word (.docx), Excel (.xlsx) & PDF', free: 'Included', pro: 'Included' },
+    { label: '8-Node Bézier Curved Auto-Crop & 16×16 Coons-Patch Mesh Dewarp', free: 'Included', pro: 'Included' },
+    { label: 'Pre-Capture 8-Handle Edge Correction & 2.5x Magnifier Loupe', free: 'Included', pro: 'Included' },
+    { label: '3-Stage Extreme De-Blur & Morphological Shock-Filter Ink Restoration', free: 'Included', pro: 'Included' },
+    { label: 'Spatial Live Text Canvas Overlay & 4-Tab OCR Studio Workbench', free: 'Included', pro: 'Included' },
+    { label: 'Document scanning, 11 non-destructive filters & QR/Barcode scanner', free: 'Included', pro: 'Included' },
+    { label: 'ID Card Two-Side A4 Sheet & Book Spread Spine Split', free: 'Included', pro: 'Included' },
+    { label: 'Export to editable Word (.docx), Excel (.xlsx), Markdown & PDF', free: 'Included', pro: 'Included' },
     { label: 'Permanent PII Redaction & Form Fill-and-Sign', free: 'Included', pro: 'Included' },
-    { label: 'Receipt Expense Tracker & Tax Reports', free: 'Included', pro: 'Included' },
-    { label: 'PDF Merge, Split, Watermarks & Searchable OCR', free: 'Included', pro: 'Included' },
-    { label: 'AES-256-GCM Secure Vault & Version Diff', free: 'Included', pro: 'Included' },
+    { label: 'Receipt Expense Tracker, Tax Reports & 9 PDF Tools', free: 'Included', pro: 'Included' },
+    { label: 'AES-256-GCM Secure Vault & Line-by-Line Version Diff', free: 'Included', pro: 'Included' },
     { label: 'Batch scan page limit', free: 'Up to 100 pages', pro: 'Up to 200 pages' },
-    { label: 'Cloud AI OCR & Assistant quota', free: '50 calls / month', pro: '1,000 calls / month' },
+    { label: 'Cloud AI OCR & Assistant quota (SHA-256 cached)', free: '50 calls / month', pro: '1,000 calls / month' },
   ];
 
   return (

@@ -18,12 +18,16 @@ export type FilterPreset =
   | 'natural'
   | 'clean_background';
 
+export type DeblurPreset = 'standard' | 'hd_deblur' | 'ultra_ink';
+
 export interface ImageAdjustments {
   brightness: number; // -100 to 100
   contrast: number; // -100 to 100
   saturation: number; // -100 to 100
   sharpness: number; // 0 to 100
   threshold: number; // 0 to 255 (used in bw/clean modes)
+  deblurStrength?: number; // 0 to 100 (3-stage de-blur & ink restoration strength)
+  deblurPreset?: DeblurPreset;
 }
 
 export const DEFAULT_ADJUSTMENTS: ImageAdjustments = {
@@ -32,6 +36,8 @@ export const DEFAULT_ADJUSTMENTS: ImageAdjustments = {
   saturation: 0,
   sharpness: 15,
   threshold: 145,
+  deblurStrength: 25,
+  deblurPreset: 'standard',
 };
 
 export interface PageAnnotation {
@@ -55,6 +61,7 @@ export interface ScanPage {
   width: number;
   height: number;
   quad: QuadPoints; // normalized 0..1 corners on original image
+  edgeCurves?: QuadPoints; // normalized 0..1 curved mid-edge points [TM, RM, BM, LM]
   rotation: 0 | 90 | 180 | 270;
   filter: FilterPreset;
   adjustments: ImageAdjustments;
@@ -105,6 +112,43 @@ export interface TableData {
   rows: string[][];
 }
 
+export interface OcrBoundingBox {
+  x: number; // normalized 0..1 left
+  y: number; // normalized 0..1 top
+  width: number; // normalized 0..1 width
+  height: number; // normalized 0..1 height
+}
+
+export type OcrBlockCategory =
+  | 'heading'
+  | 'key_value'
+  | 'table'
+  | 'amount'
+  | 'contact'
+  | 'paragraph';
+
+export interface OcrLayoutBlock {
+  id: string;
+  text: string;
+  category: OcrBlockCategory;
+  confidence: number; // 0..1
+  bbox: OcrBoundingBox;
+  key?: string;
+  value?: string;
+  lineNumber: number;
+}
+
+export interface OcrQualityMetrics {
+  overallConfidence: number; // 0..100 integer
+  wordCount: number;
+  charCount: number;
+  lineCount: number;
+  blockCount: number;
+  structuredFieldsCount: number;
+  languageLabel: string;
+  readabilityGrade: 'Archival HD' | 'High Clarity' | 'Standard' | 'Needs Scan Review';
+}
+
 export interface FormFieldItem {
   label: string;
   value: string;
@@ -120,6 +164,8 @@ export interface DocumentIntelligence {
   receipt?: ReceiptData | null;
   tables: TableData[];
   formFields?: FormFieldItem[];
+  blocks?: OcrLayoutBlock[];
+  ocrConfidence?: number;
   lastAnalyzedAt?: number;
   analyzedBy?: 'local' | 'cloud-ai';
 }

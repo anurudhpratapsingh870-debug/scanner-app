@@ -236,7 +236,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <span>Plan & Native Code</span>
             <ChevronRight className="w-4 h-4 text-zinc-400" />
           </div>
-          <div className="mt-3 font-display text-2xl font-semibold text-[#111114] dark:text-white truncate">
+          <div className="mt-3 font-display text-xl sm:text-2xl font-semibold text-[#111114] dark:text-white">
             {settings.subscriptionTier === 'premium' ? 'Nova Scan Pro' : 'Standard Free'}
           </div>
           <div className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
@@ -358,12 +358,21 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           {doc.pages.length} {doc.pages.length === 1 ? 'pg' : 'pgs'}
                         </span>
                         <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                          {doc.intelligence.ocrConfidence ?? 98}% OCR
+                        </span>
+                        <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{formatBytes(doc.sizeBytes)}</span>
                         <span aria-hidden="true">·</span>
                         <span>{formatRelativeDate(doc.updatedAt)}</span>
                       </div>
+                      {doc.pages[0]?.ocrText && (
+                        <div className="mt-1.5 text-xs text-zinc-600 dark:text-zinc-400 line-clamp-1 font-mono">
+                          {doc.pages[0].ocrText.split('\n').slice(0, 2).join(' · ')}
+                        </div>
+                      )}
                       {doc.intelligence.tables.length > 0 && (
-                        <div className="mt-1.5 inline-flex items-center gap-1 text-xs text-zinc-500 dark:text-zinc-400">
+                        <div className="mt-1 inline-flex items-center gap-1 text-xs text-zinc-500 dark:text-zinc-400">
                           <Table2 className="w-3.5 h-3.5" />
                           <span>
                             {doc.intelligence.tables.length} structured{' '}

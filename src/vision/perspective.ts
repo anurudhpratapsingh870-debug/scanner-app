@@ -172,16 +172,153 @@ export function computeQuadStability(prev: QuadPoints | null, curr: QuadPoints):
 }
 
 /**
+ * Returns the 4 straight mid-edge points [TM, RM, BM, LM] for a given 4-corner quad [TL, TR, BR, BL].
+ */
+export function getDefaultEdgeCurves(quad: QuadPoints): QuadPoints {
+  return [
+    { x: (quad[0].x + quad[1].x) * 0.5, y: (quad[0].y + quad[1].y) * 0.5 }, // Top Mid
+    { x: (quad[1].x + quad[2].x) * 0.5, y: (quad[1].y + quad[2].y) * 0.5 }, // Right Mid
+    { x: (quad[2].x + quad[3].x) * 0.5, y: (quad[2].y + quad[3].y) * 0.5 }, // Bottom Mid
+    { x: (quad[3].x + quad[0].x) * 0.5, y: (quad[3].y + quad[0].y) * 0.5 }, // Left Mid
+  ];
+}
+
+/**
+ * Given edge endpoints P0, P1 and a point M that lies ON the quadratic Bezier curve at t = 0.5,
+ * returns the exact quadratic Bezier control point C = 2*M - 0.5*(P0 + P1).
+ */
+export function computeBezierControlPoint(p0: Point, p1: Point, midOnCurve: Point): Point {
+  return {
+    x: 2 * midOnCurve.x - 0.5 * (p0.x + p1.x),
+    y: 2 * midOnCurve.y - 0.5 * (p0.y + p1.y),
+  };
+}
+
+/**
+ * Evaluates a quadratic Bezier curve B(t) = (1-t)^2 P0 + 2(1-t)t C + t^2 P1.
+ */
+export function evalQuadBezier(p0: Point, control: Point, p1: Point, t: number): Point {
+  const mt = 1 - t;
+  const w0 = mt * mt;
+  const w1 = 2 * mt * t;
+  const w2 = t * t;
+  return {
+    x: w0 * p0.x + w1 * control.x + w2 * p1.x,
+    y: w0 * p0.y + w1 * control.y + w2 * p1.y,
+  };
+}
+
+/**
+ * Checks whether edgeCurves deviate significantly from straight-line midpoints.
+ */
+export function hasCurvedEdges(quad: QuadPoints, edgeCurves?: QuadPoints): boolean {
+  if (!edgeCurves) return false;
+  const defaults = getDefaultEdgeCurves(quad);
+  for (let i = 0; i < 4; i++) {
+    if (dist(defaults[i], edgeCurves[i]) > 0.004) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Evaluates the bilinear Coons-Patch surface P(u, v) for (u, v) in [0, 1]^2
+ * bounded by 4 quadratic Bezier edges (Top, Right, Bottom, Left).
+ */
+export function evaluateCoonsPatchPoint(
+  u: number,
+  v: number,
+  quad: QuadPoints,
+  edgeCurves?: QuadPoints
+): Point {
+  const curves = edgeCurves ?? getDefaultEdgeCurves(quad);
+  const cTop = computeBezierControlPoint(quad[0], quad[1], curves[0]);
+  const cRight = computeBezierControlPoint(quad[1], quad[2], curves[1]);
+  const cBottom = computeBezierControlPoint(quad[3], quad[2], curves[2]);
+  const cLeft = computeBezierControlPoint(quad[0], quad[3], curves[3]);
+
+  const topPt = evalQuadBezier(quad[0], cTop, quad[1], u);
+  const bottomPt = evalQuadBezier(quad[3], cBottom, quad[2], u);
+  const leftPt = evalQuadBezier(quad[0], cLeft, quad[3], v);
+  const rightPt = evalQuadBezier(quad[1], cRight, quad[2], v);
+
+  const cornerX =
+    (1 - u) * (1 - v) * quad[0].x +
+    u * (1 - v) * quad[1].x +
+    u * v * quad[2].x +
+    (1 - u) * v * quad[3].x;
+  const cornerY =
+    (1 - u) * (1 - v) * quad[0].y +
+    u * (1 - v) * quad[1].y +
+    u * v * quad[2].y +
+    (1 - u) * v * quad[3].y;
+
+  return {
+    x: (1 - v) * topPt.x + v * bottomPt.x + (1 - u) * leftPt.x + u * rightPt.x - cornerX,
+    y: (1 - v) * topPt.y + v * bottomPt.y + (1 - u) * leftPt.y + u * rightPt.y - cornerY,
+  };
+}
+
+/**
+ * Builds a 16x16 Coons-Patch surface mesh (17x17 vertices = 256 cells) mapping
+ * normalized target coordinates (u_i, v_j) to source coordinates.
+ */
+export function buildCoonsPatchMesh16x16(
+  quad: QuadPoints,
+  edgeCurves?: QuadPoints,
+  divisions = 16
+): Point[][] {
+  const grid: Point[][] = [];
+  for (let r = 0; r <= divisions; r++) {
+    const v = r / divisions;
+    const row: Point[] = [];
+    for (let c = 0; c <= divisions; c++) {
+      const u = c / divisions;
+      row.push(evaluateCoonsPatchPoint(u, v, quad, edgeCurves));
+    }
+    grid.push(row);
+  }
+  return grid;
+}
+
+/**
+ * Generates an SVG path string (`M ... Q ...`) for an 8-node curved document boundary
+ * scaled by scaleX and scaleY (e.g. 100 for viewBox="0 0 100 100").
+ */
+export function buildCurvedQuadSvgPath(
+  quad: QuadPoints,
+  edgeCurves?: QuadPoints,
+  scaleX = 100,
+  scaleY = 100
+): string {
+  const curves = edgeCurves ?? getDefaultEdgeCurves(quad);
+  const c0 = computeBezierControlPoint(quad[0], quad[1], curves[0]);
+  const c1 = computeBezierControlPoint(quad[1], quad[2], curves[1]);
+  const c2 = computeBezierControlPoint(quad[2], quad[3], curves[2]);
+  const c3 = computeBezierControlPoint(quad[3], quad[0], curves[3]);
+
+  const fmt = (p: Point) => `${(p.x * scaleX).toFixed(2)} ${(p.y * scaleY).toFixed(2)}`;
+  return `M ${fmt(quad[0])} Q ${fmt(c0)} ${fmt(quad[1])} Q ${fmt(c1)} ${fmt(quad[2])} Q ${fmt(c2)} ${fmt(quad[3])} Q ${fmt(c3)} ${fmt(quad[0])} Z`;
+}
+
+/**
  * Real document boundary detector operating on a grayscale luminance buffer.
- * Uses Sobel gradient magnitude + adaptive percentile edge selection + extreme corner fitting.
+ * Uses Sobel gradient magnitude + adaptive percentile edge selection + extreme corner fitting
+ * + normal-ray mid-edge contour snapping for curved book pages and curled receipts.
  */
 export function detectDocumentQuadFromGrayscale(
   gray: Uint8Array,
   width: number,
   height: number
-): { quad: QuadPoints; confidence: number } {
+): { quad: QuadPoints; edgeCurves: QuadPoints; confidence: number; curveDeviation: number } {
   if (width < 16 || height < 16 || gray.length < width * height) {
-    return { quad: FULL_FRAME_QUAD, confidence: 0 };
+    return {
+      quad: FULL_FRAME_QUAD,
+      edgeCurves: getDefaultEdgeCurves(FULL_FRAME_QUAD),
+      confidence: 0,
+      curveDeviation: 0,
+    };
   }
 
   // 1. Compute Sobel edge magnitude and luminance stats
@@ -222,7 +359,12 @@ export function detectDocumentQuadFromGrayscale(
   }
 
   if (maxMag < 35 || count === 0) {
-    return { quad: FULL_FRAME_QUAD, confidence: 0.1 };
+    return {
+      quad: FULL_FRAME_QUAD,
+      edgeCurves: getDefaultEdgeCurves(FULL_FRAME_QUAD),
+      confidence: 0.1,
+      curveDeviation: 0,
+    };
   }
 
   const meanMag = sumMag / count;
@@ -268,7 +410,12 @@ export function detectDocumentQuadFromGrayscale(
   }
 
   if (strongCount < 40) {
-    return { quad: FULL_FRAME_QUAD, confidence: 0.15 };
+    return {
+      quad: FULL_FRAME_QUAD,
+      edgeCurves: getDefaultEdgeCurves(FULL_FRAME_QUAD),
+      confidence: 0.15,
+      curveDeviation: 0,
+    };
   }
 
   const candidate = orderQuadPoints([
@@ -281,11 +428,85 @@ export function detectDocumentQuadFromGrayscale(
   const area = computeQuadArea(candidate);
   // Valid document should occupy at least 14% and at most 96% of frame
   if (area < 0.14 || area > 0.97) {
-    return { quad: FULL_FRAME_QUAD, confidence: 0.2 };
+    return {
+      quad: FULL_FRAME_QUAD,
+      edgeCurves: getDefaultEdgeCurves(FULL_FRAME_QUAD),
+      confidence: 0.2,
+      curveDeviation: 0,
+    };
   }
 
+  // 3. Snap the 4 mid-edge control nodes along each edge normal (+/- 28px scaled) to curved paper contours
+  const defaultMidpoints = getDefaultEdgeCurves(candidate);
+  const snappedMidpoints: Point[] = [];
+  const maxSnapPx = Math.max(6, Math.round(Math.min(width, height) * 0.085)); // ~28px on 320px analysis buffer
+  let totalDeviation = 0;
+
+  for (let e = 0; e < 4; e++) {
+    const pA = candidate[e];
+    const pB = candidate[(e + 1) % 4];
+    const mid = defaultMidpoints[e];
+    const midPxX = mid.x * width;
+    const midPxY = mid.y * height;
+
+    const dx = (pB.x - pA.x) * width;
+    const dy = (pB.y - pA.y) * height;
+    const len = Math.hypot(dx, dy);
+    if (len < 12) {
+      snappedMidpoints.push(mid);
+      continue;
+    }
+
+    // Unit normal perpendicular to edge
+    const nx = -dy / len;
+    const ny = dx / len;
+    // Unit tangent along edge (for averaging a 5-pixel band around midpoint)
+    const tx = dx / len;
+    const ty = dy / len;
+
+    let bestOffset = 0;
+    let bestScore = 0;
+    const baseSampleX = Math.max(marginX, Math.min(width - marginX - 1, Math.round(midPxX)));
+    const baseSampleY = Math.max(marginY, Math.min(height - marginY - 1, Math.round(midPxY)));
+    const baseMag = edges[baseSampleY * width + baseSampleX];
+
+    for (let offset = -maxSnapPx; offset <= maxSnapPx; offset++) {
+      let bandSum = 0;
+      for (let tStep = -2; tStep <= 2; tStep++) {
+        const sx = Math.round(midPxX + nx * offset + tx * tStep * 2);
+        const sy = Math.round(midPxY + ny * offset + ty * tStep * 2);
+        if (sx >= marginX && sx < width - marginX && sy >= marginY && sy < height - marginY) {
+          bandSum += edges[sy * width + sx];
+        }
+      }
+      // Gentle distance regularization so flat edges stay straight unless curved contour is genuinely stronger
+      const distancePenalty = 1 - Math.abs(offset) / (maxSnapPx * 3.2);
+      const score = (bandSum / 5) * distancePenalty;
+      if (score > bestScore) {
+        bestScore = score;
+        bestOffset = offset;
+      }
+    }
+
+    if (bestScore >= threshold * 0.85 && bestScore > baseMag * 1.15 && Math.abs(bestOffset) >= 2) {
+      const snappedX = Math.max(0.01, Math.min(0.99, (midPxX + nx * bestOffset) / width));
+      const snappedY = Math.max(0.01, Math.min(0.99, (midPxY + ny * bestOffset) / height));
+      const pt = { x: snappedX, y: snappedY };
+      totalDeviation += dist(mid, pt);
+      snappedMidpoints.push(pt);
+    } else {
+      snappedMidpoints.push(mid);
+    }
+  }
+
+  const edgeCurves = snappedMidpoints as QuadPoints;
   const confidence = Math.min(0.98, 0.45 + Math.min(0.45, area * 0.7) + Math.min(0.1, strongCount / 4000));
-  return { quad: candidate, confidence };
+  return {
+    quad: candidate,
+    edgeCurves,
+    confidence,
+    curveDeviation: Number((totalDeviation / 4).toFixed(4)),
+  };
 }
 
 /**

@@ -29,6 +29,23 @@ interface DocumentDao {
         """
         SELECT DISTINCT d.* FROM documents d
         LEFT JOIN pages p ON p.documentId = d.id
+        LEFT JOIN pages_fts fts ON fts.rowid = p.rowid
+        WHERE d.trashed = 0 AND (
+            fts.ocrText MATCH :ftsQuery
+            OR d.title LIKE '%' || :rawQuery || '%'
+            OR d.folder LIKE '%' || :rawQuery || '%'
+            OR d.tagsCsv LIKE '%' || :rawQuery || '%'
+        )
+        ORDER BY d.updatedAt DESC
+        """
+    )
+    fun searchDocumentsFts(ftsQuery: String, rawQuery: String): Flow<List<DocumentWithPages>>
+
+    @Transaction
+    @Query(
+        """
+        SELECT DISTINCT d.* FROM documents d
+        LEFT JOIN pages p ON p.documentId = d.id
         WHERE d.trashed = 0 AND (
             d.title LIKE '%' || :query || '%'
             OR d.folder LIKE '%' || :query || '%'
@@ -72,8 +89,13 @@ interface VaultDao {
 }
 
 @Database(
-    entities = [DocumentEntity::class, PageEntity::class, VaultEntity::class],
-    version = 1,
+    entities = [
+        DocumentEntity::class,
+        PageEntity::class,
+        PageFtsEntity::class,
+        VaultEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class NovaScanDatabase : RoomDatabase() {

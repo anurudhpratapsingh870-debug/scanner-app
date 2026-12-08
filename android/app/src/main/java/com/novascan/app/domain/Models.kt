@@ -39,11 +39,19 @@ data class QuadPoints(
 enum class ScanMode(val label: String) {
     DOCUMENT("Document"),
     MULTI_PAGE("Multi-Page"),
-    ID_CARD("ID Card"),
+    ID_CARD("ID Card (2-Side)"),
+    BOOK("Book Split"),
+    QR_BARCODE("QR Code"),
     RECEIPT("Receipt"),
-    BOOK("Book"),
     WHITEBOARD("Whiteboard")
 }
+
+@Serializable
+data class BatchDraftRecord(
+    val filePaths: List<String> = emptyList(),
+    val quads: List<QuadPoints> = emptyList(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
 
 enum class DocumentType(val label: String) {
     INVOICE("Invoice"),

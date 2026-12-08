@@ -169,6 +169,56 @@ test('1:1 Android Retrofit API contract matches Express server.ts routes', () =>
   }
 });
 
+test('Performance & Perfection Hardening Pass: Room FTS4, EMA Corner Smoother, Two-Tier Proxy LruCache, 640x480 CameraX, and Interactive Compose Redact/ID/Book/QR UI', () => {
+  const entities = fs.readFileSync(
+    path.join(ANDROID_ROOT, 'app/src/main/java/com/novascan/app/data/local/Entities.kt'),
+    'utf8'
+  );
+  assert.ok(entities.includes('@Fts4(contentEntity = PageEntity::class)'), 'Entities.kt missing @Fts4 PageFtsEntity');
+  assert.ok(entities.includes('tableName = "pages_fts"'), 'Entities.kt missing pages_fts virtual table');
+
+  const db = fs.readFileSync(
+    path.join(ANDROID_ROOT, 'app/src/main/java/com/novascan/app/data/local/NovaScanDatabase.kt'),
+    'utf8'
+  );
+  assert.ok(db.includes('pages_fts') && db.includes('MATCH :ftsQuery'), 'NovaScanDatabase missing FTS4 MATCH query');
+
+  const analyzer = fs.readFileSync(
+    path.join(ANDROID_ROOT, 'app/src/main/java/com/novascan/app/camera/DocumentAnalyzer.kt'),
+    'utf8'
+  );
+  assert.ok(analyzer.includes('smoothQuadEma'), 'DocumentAnalyzer missing EMA corner smoothing');
+
+  const processor = fs.readFileSync(
+    path.join(ANDROID_ROOT, 'app/src/main/java/com/novascan/app/vision/OpenCvImageProcessor.kt'),
+    'utf8'
+  );
+  assert.ok(processor.includes('warpedProxyLruCache'), 'OpenCvImageProcessor missing LruCache for proxy bitmaps');
+  assert.ok(processor.includes('PROXY_MAX_DIMENSION = 1280'), 'OpenCvImageProcessor missing PROXY_MAX_DIMENSION');
+  assert.ok(processor.includes('downscaleForCloudUpload'), 'OpenCvImageProcessor missing 1600px Cloud OCR downscaler');
+  assert.ok(processor.includes('dewarpCurvedBezierMesh16x16'), 'OpenCvImageProcessor missing 16x16 Coons-Patch curved mesh dewarp');
+  assert.ok(processor.includes('applyThreeStageDeblurPipeline'), 'OpenCvImageProcessor missing 3-stage De-Blur & Ink Restoration pipeline');
+
+  const camera = fs.readFileSync(
+    path.join(ANDROID_ROOT, 'app/src/main/java/com/novascan/app/ui/screens/CameraScanScreen.kt'),
+    'utf8'
+  );
+  assert.ok(camera.includes('Size(640, 480)'), 'CameraScanScreen missing 640x480 low-power ImageAnalysis target');
+  assert.ok(camera.includes('BatchDraftRecord'), 'CameraScanScreen missing crash-safe batch draft recovery');
+  assert.ok(camera.includes('ScanMode.ID_CARD') && camera.includes('composeTwoSideIdSheet'), 'CameraScanScreen missing live 2-Side ID Card composition');
+  assert.ok(camera.includes('ScanMode.BOOK') && camera.includes('splitBookSpread'), 'CameraScanScreen missing live Book Spread spine split');
+  assert.ok(camera.includes('ScanMode.QR_BARCODE') && camera.includes('barcodeEngine.scanBitmap'), 'CameraScanScreen missing live ML Kit QR/Barcode scan');
+  assert.ok(camera.includes('quadraticBezierTo') && camera.includes('emeraldLockColor'), 'CameraScanScreen missing 8-node curved Bezier path and animated emerald Auto-Crop lock glow');
+
+  const editor = fs.readFileSync(
+    path.join(ANDROID_ROOT, 'app/src/main/java/com/novascan/app/ui/screens/DocumentEditorScreen.kt'),
+    'utf8'
+  );
+  assert.ok(editor.includes('EditorToolMode.REDACT_FILL'), 'DocumentEditorScreen missing interactive REDACT_FILL mode');
+  assert.ok(editor.includes('burnRedactionsAndSave'), 'DocumentEditorScreen missing burnRedactionsAndSave action');
+  assert.ok(editor.includes('exportAndShareDocx') && editor.includes('exportAndShareXlsx'), 'DocumentEditorScreen missing DOCX/XLSX export actions');
+});
+
 test('Live Express backend E2E: health, CORS, Android source explorer security, and Play Billing verification', async () => {
   const healthRes = await fetch(`${BASE_URL}/api/health`);
   assert.equal(healthRes.status, 200);
@@ -206,7 +256,7 @@ test('Live Express backend E2E: health, CORS, Android source explorer security, 
   assert.equal(billJson.verified, false);
 });
 
-test('Live Express backend E2E: all 5 Gemini AI endpoints (summarize, translate, extract-table, qa, ocr)', async () => {
+test('Live Express backend E2E: all 5 Gemini AI endpoints + SHA-256 response cache HIT', async () => {
   const sampleText = [
     'ACME CLOUD SERVICES INC.',
     'Invoice #INV-2026-089 | Date: 2026-03-14 | Due: 2026-04-15',
@@ -222,8 +272,8 @@ test('Live Express backend E2E: all 5 Gemini AI endpoints (summarize, translate,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (res.status >= 500) {
-      await new Promise((r) => setTimeout(r, 800));
+    if (res.status === 429 || res.status >= 500) {
+      await new Promise((r) => setTimeout(r, 500));
       res = await fetch(`${BASE_URL}${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -249,6 +299,11 @@ test('Live Express backend E2E: all 5 Gemini AI endpoints (summarize, translate,
   assert.equal(sumRes.status, 200);
   const sumJson = (await sumRes.json()) as { summary: string; keyPoints: string[] };
   assert.ok(sumJson.summary.length > 10);
+
+  // Verify SHA-256 response cache returns instant HIT on identical request
+  const cachedRes = await postWithRetry('/api/ai/summarize', { title: 'Invoice_2026_089.pdf', text: sampleText });
+  assert.equal(cachedRes.status, 200);
+  assert.equal(cachedRes.headers.get('x-ai-cache'), 'HIT');
 
   assert.equal(transRes.status, 200);
   const transJson = (await transRes.json()) as { translatedText: string };

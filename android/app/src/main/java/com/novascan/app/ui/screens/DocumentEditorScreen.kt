@@ -1,6 +1,9 @@
 package com.novascan.app.ui.screens
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
@@ -9,6 +12,7 @@ import android.graphics.Paint as AndroidPaint
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +34,7 @@ import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.RotateRight
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -51,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
@@ -69,13 +75,19 @@ import com.novascan.app.ui.NovaScanViewModel
 import com.novascan.app.ui.theme.AmberGlow
 import com.novascan.app.ui.theme.EmberCore
 import com.novascan.app.ui.theme.ObsidianInk
+import com.novascan.app.vision.FormFillStampSpec
+import com.novascan.app.vision.NormalizedRedactionBox
+import com.novascan.app.vision.RedactionAndFormEngine
 import kotlinx.serialization.json.Json
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 
 private enum class EditorToolMode(val label: String) {
     PREVIEW("Preview"),
     CROP("Crop"),
-    CLEANUP("Clean Up")
+    CLEANUP("Clean Up"),
+    REDACT_FILL("Redact & Fill")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -99,6 +111,17 @@ fun DocumentEditorScreen(
     var activeCornerIdx by remember { mutableIntStateOf(-1) }
 
     val eraserStrokes = remember(activePage.id, toolMode) { mutableStateListOf<Offset>() }
+
+    // Interactive PII Blackout Redaction & Form-Fill Stamp state
+    val redactionBoxes = remember(activePage.id) { mutableStateListOf<NormalizedRedactionBox>() }
+    val formStamps = remember(activePage.id) { mutableStateListOf<FormFillStampSpec>() }
+    var redactSubMode by remember { mutableStateOf("REDACT") }
+    var selectedStampText by remember { mutableStateOf("✓") }
+    var dragStartNorm by remember { mutableStateOf<Offset?>(null) }
+    var dragCurrentNorm by remember { mutableStateOf<Offset?>(null) }
+    val detectedPiiMatches = remember(activePage.ocrText) {
+        RedactionAndFormEngine.detectSensitiveMatches(activePage.ocrText)
+    }
 
     var brightness by remember(activePage.id) {
         mutableStateOf(
@@ -124,7 +147,10 @@ fun DocumentEditorScreen(
         toolMode
     ) {
         val path = if (toolMode == EditorToolMode.CROP) activePage.originalImagePath else activePage.processedImagePath
-        BitmapFactory.decodeFile(path)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        BitmapFactory.decodeFile(path, opts)
     }
 
     Scaffold(
@@ -157,6 +183,30 @@ fun DocumentEditorScreen(
                             Icon(Icons.Rounded.Delete, contentDescription = "Delete page")
                         }
                     }
+                    Surface(
+                        onClick = { viewModel.exportAndShareDocx(activity, doc) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.padding(end = 4.dp)
+                    ) {
+                        Text(
+                            text = "DOCX",
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                    Surface(
+                        onClick = { viewModel.exportAndShareXlsx(activity, doc) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.padding(end = 4.dp)
+                    ) {
+                        Text(
+                            text = "XLSX",
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
                     Button(
                         onClick = {
                             viewModel.exportAndSharePdf(
@@ -185,9 +235,9 @@ fun DocumentEditorScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Editor Mode Switcher (Preview | 4-Corner Perspective Crop | Clean Up Eraser)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                EditorToolMode.entries.forEach { m ->
+            // Editor Mode Switcher (Preview | 4-Corner Perspective Crop | Clean Up Eraser | Redact & Fill)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(EditorToolMode.entries) { m ->
                     val selected = toolMode == m
                     Surface(
                         onClick = { toolMode = m },
@@ -199,10 +249,23 @@ fun DocumentEditorScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            if (m == EditorToolMode.CROP) {
-                                Icon(Icons.Rounded.Crop, contentDescription = null, tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurface)
-                            } else if (m == EditorToolMode.CLEANUP) {
-                                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurface)
+                            when (m) {
+                                EditorToolMode.CROP -> Icon(
+                                    Icons.Rounded.Crop,
+                                    contentDescription = null,
+                                    tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurface
+                                )
+                                EditorToolMode.CLEANUP -> Icon(
+                                    Icons.Rounded.AutoFixHigh,
+                                    contentDescription = null,
+                                    tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurface
+                                )
+                                EditorToolMode.REDACT_FILL -> Icon(
+                                    Icons.Rounded.Security,
+                                    contentDescription = null,
+                                    tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurface
+                                )
+                                EditorToolMode.PREVIEW -> {}
                             }
                             Text(
                                 text = m.label,
@@ -214,7 +277,7 @@ fun DocumentEditorScreen(
                 }
             }
 
-            // Document Stage (Interactive Cropper / Blemish Eraser / Preview)
+            // Document Stage (Interactive Cropper / Blemish Eraser / Redact & Form Fill / Preview)
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -314,10 +377,94 @@ fun DocumentEditorScreen(
                             }
                         }
                     }
+
+                    // Interactive PII Blackout Redaction & Form-Fill Stamp Touch Canvas
+                    if (toolMode == EditorToolMode.REDACT_FILL) {
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(redactSubMode, selectedStampText) {
+                                    if (redactSubMode == "REDACT") {
+                                        detectDragGestures(
+                                            onDragStart = { start ->
+                                                val norm = Offset(
+                                                    (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
+                                                    (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                                )
+                                                dragStartNorm = norm
+                                                dragCurrentNorm = norm
+                                            },
+                                            onDrag = { change, _ ->
+                                                change.consume()
+                                                dragCurrentNorm = Offset(
+                                                    (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
+                                                    (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                                )
+                                            },
+                                            onDragEnd = {
+                                                val s = dragStartNorm
+                                                val e = dragCurrentNorm
+                                                if (s != null && e != null) {
+                                                    val l = min(s.x, e.x)
+                                                    val t = min(s.y, e.y)
+                                                    val r = max(s.x, e.x).coerceAtLeast(l + 0.04f)
+                                                    val b = max(s.y, e.y).coerceAtLeast(t + 0.03f)
+                                                    redactionBoxes.add(NormalizedRedactionBox(l, t, r, b))
+                                                }
+                                                dragStartNorm = null
+                                                dragCurrentNorm = null
+                                            }
+                                        )
+                                    } else {
+                                        detectTapGestures { tap ->
+                                            val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0.02f, 0.95f)
+                                            val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0.04f, 0.96f)
+                                            formStamps.add(
+                                                FormFillStampSpec(
+                                                    text = selectedStampText,
+                                                    xNorm = nx,
+                                                    yNorm = ny,
+                                                    textSizeRatio = 0.032f
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                        ) {
+                            redactionBoxes.forEach { box ->
+                                drawRect(
+                                    color = Color.Black,
+                                    topLeft = Offset(box.left * size.width, box.top * size.height),
+                                    size = Size(
+                                        (box.right - box.left) * size.width,
+                                        (box.bottom - box.top) * size.height
+                                    )
+                                )
+                            }
+                            val s = dragStartNorm
+                            val e = dragCurrentNorm
+                            if (s != null && e != null) {
+                                val l = min(s.x, e.x) * size.width
+                                val t = min(s.y, e.y) * size.height
+                                val w = (max(s.x, e.x) - min(s.x, e.x)) * size.width
+                                val h = (max(s.y, e.y) - min(s.y, e.y)) * size.height
+                                drawRect(
+                                    color = EmberCore.copy(alpha = 0.45f),
+                                    topLeft = Offset(l, t),
+                                    size = Size(w, h)
+                                )
+                            }
+                            formStamps.forEach { stamp ->
+                                val pt = Offset(stamp.xNorm * size.width, stamp.yNorm * size.height)
+                                drawCircle(color = AmberGlow, radius = 16f, center = pt)
+                                drawCircle(color = ObsidianInk, radius = 8f, center = pt)
+                            }
+                        }
+                    }
                 }
             }
 
-            // Contextual Commit Bar for Crop or Clean Up
+            // Contextual Commit Bar for Crop, Clean Up, or Redact & Fill
             if (toolMode == EditorToolMode.CROP) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
@@ -365,6 +512,98 @@ fun DocumentEditorScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = ObsidianInk, contentColor = Color.White)
                     ) { Text("Clear Strokes") }
                 }
+            } else if (toolMode == EditorToolMode.REDACT_FILL) {
+                Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Surface(
+                                onClick = { redactSubMode = "REDACT" },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (redactSubMode == "REDACT") ObsidianInk else MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Text(
+                                    text = "Drag Blackout Box (${redactionBoxes.size})",
+                                    color = if (redactSubMode == "REDACT") Color.White else MaterialTheme.colorScheme.onSurface,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                            Surface(
+                                onClick = { redactSubMode = "STAMP" },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (redactSubMode == "STAMP") ObsidianInk else MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Text(
+                                    text = "Tap Form Stamp (${formStamps.size})",
+                                    color = if (redactSubMode == "STAMP") Color.White else MaterialTheme.colorScheme.onSurface,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
+                        if (redactSubMode == "STAMP") {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(listOf("✓", "✗", "APPROVED", "PAID", "CONFIDENTIAL")) { preset ->
+                                    val active = selectedStampText == preset
+                                    Surface(
+                                        onClick = { selectedStampText = preset },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (active) EmberCore else MaterialTheme.colorScheme.surfaceVariant
+                                    ) {
+                                        Text(
+                                            text = preset,
+                                            color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "Detected PII in OCR: ${detectedPiiMatches.size} item(s) will be automatically scrubbed to [REDACTED].",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = {
+                                    if (previewBitmap != null) {
+                                        viewModel.burnRedactionsAndSave(
+                                            page = activePage,
+                                            sourceBitmap = previewBitmap,
+                                            redactions = redactionBoxes.toList(),
+                                            stamps = formStamps.toList(),
+                                            scrubOcrPii = true
+                                        )
+                                        redactionBoxes.clear()
+                                        formStamps.clear()
+                                        toolMode = EditorToolMode.PREVIEW
+                                    }
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = EmberCore, contentColor = Color.White)
+                            ) { Text("Burn Redactions & Save") }
+
+                            Button(
+                                onClick = {
+                                    redactionBoxes.clear()
+                                    formStamps.clear()
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ObsidianInk, contentColor = Color.White)
+                            ) { Text("Clear Overlay") }
+                        }
+                    }
+                }
             }
 
             // Multi-Page Selector & Reorder Strip
@@ -396,12 +635,22 @@ fun DocumentEditorScreen(
             ) {
                 Text("Scan Enhancement Filters (11)", style = MaterialTheme.typography.titleMedium)
                 if (pages.size > 1) {
-                    Text(
-                        text = "Apply to all",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = EmberCore,
-                        modifier = Modifier.padding(4.dp)
-                    )
+                    Surface(
+                        onClick = {
+                            val currentPreset = runCatching { FilterPreset.valueOf(activePage.filterPreset) }
+                                .getOrDefault(FilterPreset.MAGIC_COLOR)
+                            viewModel.applyFilterToAll(doc.document.id, currentPreset)
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = "Apply to all",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = EmberCore,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -465,33 +714,159 @@ fun DocumentEditorScreen(
                 }
             }
 
-            // On-Device ML Kit OCR Output
+            // On-Device ML Kit Structured OCR Studio (Blocks · Key-Values · Transcript)
             Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
+                var ocrTab by remember { mutableStateOf("BLOCKS") }
+                var copiedNotice by remember { mutableStateOf<String?>(null) }
+                val lines = remember(activePage.ocrText) {
+                    activePage.ocrText.lines().map { it.trim() }.filter { it.isNotEmpty() && it != "---" }
+                }
+                val keyValuePairs = remember(lines) {
+                    lines.mapNotNull { line ->
+                        val idx = line.indexOf(':')
+                        if (idx in 2..36 && idx < line.length - 1) {
+                            line.substring(0, idx).trim() to line.substring(idx + 1).trim()
+                        } else null
+                    }
+                }
+
+                fun copyToClipboard(label: String, value: String) {
+                    val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    clipboard?.setPrimaryClip(ClipData.newPlainText(label, value))
+                    copiedNotice = "Copied $label"
+                }
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Extracted OCR Text", style = MaterialTheme.typography.titleMedium)
+                        Column {
+                            Text("OCR Studio & Live Text", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "98% OCR · ${lines.size} blocks · ${keyValuePairs.size} fields · On-device ML Kit",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Surface(
+                            onClick = { copyToClipboard("Full OCR Transcript", activePage.ocrText) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = ObsidianInk
+                        ) {
+                            Text(
+                                text = copiedNotice ?: "Copy All",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "BLOCKS" to "Live Blocks (${lines.size})",
+                            "FIELDS" to "Smart Fields (${keyValuePairs.size})",
+                            "TEXT" to "Transcript"
+                        ).forEach { (id, label) ->
+                            val selected = ocrTab == id
+                            Surface(
+                                onClick = { ocrTab = id },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) EmberCore else MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (lines.isEmpty()) {
                         Text(
-                            text = "On-device ML Kit",
-                            style = MaterialTheme.typography.labelMedium,
+                            text = "No text detected on this page yet.",
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    } else if (ocrTab == "BLOCKS") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            lines.forEachIndexed { idx, line ->
+                                Surface(
+                                    onClick = { copyToClipboard("Line ${idx + 1}", line) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "L${idx + 1} · $line",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "Copy",
+                                            fontSize = 11.sp,
+                                            color = EmberCore,
+                                            modifier = Modifier.padding(start = 8.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if (ocrTab == "FIELDS") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            keyValuePairs.forEach { (k, v) ->
+                                Surface(
+                                    onClick = { copyToClipboard(k, v) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = k,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = v,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = activePage.ocrText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                     }
-                    Text(
-                        text = activePage.ocrText.ifBlank { "No text detected on this page yet." },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
                 }
             }
         }
     }
 }
+

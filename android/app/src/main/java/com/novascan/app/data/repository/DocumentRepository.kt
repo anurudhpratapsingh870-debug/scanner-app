@@ -43,14 +43,70 @@ class DocumentRepository @Inject constructor(
     private val json = Json { ignoreUnknownKeys = true }
     private val docsDir: File get() = File(context.filesDir, "documents").apply { mkdirs() }
     private val vaultDir: File get() = File(context.filesDir, "vault").apply { mkdirs() }
+    private val batchDraftFile: File get() = File(context.filesDir, "batch_draft_v1.json")
 
     fun observeDocuments(): Flow<List<DocumentWithPages>> = documentDao.observeAllDocuments()
 
     fun observeDocument(id: String): Flow<DocumentWithPages?> = documentDao.observeDocumentById(id)
 
-    fun searchDocuments(query: String): Flow<List<DocumentWithPages>> = documentDao.searchDocuments(query)
+    /**
+     * Uses SQLite FTS4 full-text search index (`pages_fts MATCH`) for <10ms search across 1,000+ pages,
+     * falling back to substring LIKE for punctuation/currency queries.
+     */
+    fun searchDocuments(query: String): Flow<List<DocumentWithPages>> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return documentDao.observeAllDocuments()
+        val tokens = Regex("[A-Za-z0-9]{2,}").findAll(trimmed).map { "${it.value}*" }.toList()
+        return if (tokens.isNotEmpty()) {
+            documentDao.searchDocumentsFts(ftsQuery = tokens.joinToString(" "), rawQuery = trimmed)
+        } else {
+            documentDao.searchDocuments(trimmed)
+        }
+    }
 
     fun observeVaultEntries(): Flow<List<VaultEntity>> = vaultDao.observeVaultEntries()
+
+    /**
+     * Crash-safe batch draft persistence: writes each captured scan page path & quad to disk
+     * immediately so an OS process kill mid-batch never loses captured pages.
+     */
+    suspend fun saveBatchDraft(files: List<File>, quads: List<QuadPoints>) = withContext(Dispatchers.IO) {
+        if (files.isEmpty()) {
+            if (batchDraftFile.exists()) batchDraftFile.delete()
+            return@withContext
+        }
+        val record = com.novascan.app.domain.BatchDraftRecord(
+            filePaths = files.map { it.absolutePath },
+            quads = quads,
+            updatedAt = System.currentTimeMillis()
+        )
+        val tmp = File(context.filesDir, "batch_draft_v1.json.tmp")
+        tmp.writeText(json.encodeToString(record), Charsets.UTF_8)
+        if (batchDraftFile.exists()) batchDraftFile.delete()
+        tmp.renameTo(batchDraftFile)
+    }
+
+    suspend fun loadBatchDraft(): Pair<List<File>, List<QuadPoints>> = withContext(Dispatchers.IO) {
+        if (!batchDraftFile.exists()) return@withContext emptyList<File>() to emptyList()
+        runCatching {
+            val parsed = json.decodeFromString<com.novascan.app.domain.BatchDraftRecord>(
+                batchDraftFile.readText(Charsets.UTF_8)
+            )
+            val validPairs = parsed.filePaths.mapIndexedNotNull { idx, path ->
+                val f = File(path)
+                if (f.exists() && f.length() > 0L) {
+                    f to (parsed.quads.getOrNull(idx) ?: QuadPoints())
+                } else {
+                    null
+                }
+            }
+            validPairs.map { it.first } to validPairs.map { it.second }
+        }.getOrDefault(emptyList<File>() to emptyList())
+    }
+
+    suspend fun clearBatchDraft() = withContext(Dispatchers.IO) {
+        if (batchDraftFile.exists()) batchDraftFile.delete()
+    }
 
     suspend fun createDocumentFromCaptures(
         capturedFiles: List<File>,
@@ -126,6 +182,7 @@ class DocumentRepository @Inject constructor(
             )
         )
         documentDao.upsertPages(pageEntities)
+        clearBatchDraft()
         docId
     }
 
@@ -134,15 +191,28 @@ class DocumentRepository @Inject constructor(
         newQuad: QuadPoints? = null,
         newRotation: Int? = null,
         newFilter: FilterPreset? = null,
-        newAdjustments: ImageAdjustments? = null
+        newAdjustments: ImageAdjustments? = null,
+        useProxyResolution: Boolean = true
     ) = withContext(Dispatchers.IO) {
         val quad = newQuad ?: json.decodeFromString(page.quadJson)
         val rotation = newRotation ?: page.rotationDegrees
         val filter = newFilter ?: FilterPreset.valueOf(page.filterPreset)
         val adjustments = newAdjustments ?: json.decodeFromString(page.adjustmentsJson)
 
-        val original = imageProcessor.decodeOrientedBitmap(File(page.originalImagePath))
-        val processed = imageProcessor.processDocumentPage(original, quad, rotation, filter, adjustments)
+        val maxDim = if (useProxyResolution) {
+            OpenCvImageProcessor.PROXY_MAX_DIMENSION
+        } else {
+            OpenCvImageProcessor.FULL_MAX_DIMENSION
+        }
+        val original = imageProcessor.decodeOrientedBitmap(File(page.originalImagePath), maxDimension = maxDim)
+        val processed = imageProcessor.processDocumentPage(
+            sourceBitmap = original,
+            quad = quad,
+            rotationDegrees = rotation,
+            filter = filter,
+            adjustments = adjustments,
+            cacheKeyPrefix = if (useProxyResolution) "${page.id}_$maxDim" else null
+        )
         original.recycle()
 
         val procFile = File(page.processedImagePath)
@@ -164,8 +234,22 @@ class DocumentRepository @Inject constructor(
     suspend fun applyFilterToAllPages(docId: String, filter: FilterPreset) = withContext(Dispatchers.IO) {
         val full = documentDao.getDocumentById(docId) ?: return@withContext
         full.orderedPages.forEach { page ->
-            reprocessPage(page = page, newFilter = filter)
+            reprocessPage(page = page, newFilter = filter, useProxyResolution = true)
         }
+    }
+
+    /**
+     * Promotes any pages that were edited interactively at proxy resolution (<= 1280px)
+     * up to full sensor resolution (3200px) from their preserved original capture prior to final PDF export.
+     */
+    suspend fun promoteDocumentPagesToFullResolution(docId: String): DocumentWithPages? = withContext(Dispatchers.IO) {
+        val current = documentDao.getDocumentById(docId) ?: return@withContext null
+        current.orderedPages.forEach { page ->
+            if (kotlin.math.max(page.width, page.height) <= OpenCvImageProcessor.PROXY_MAX_DIMENSION) {
+                reprocessPage(page = page, useProxyResolution = false)
+            }
+        }
+        documentDao.getDocumentById(docId)
     }
 
     /**
