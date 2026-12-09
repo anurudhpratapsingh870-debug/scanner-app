@@ -16,9 +16,13 @@ export type FilterPreset =
   | 'photo'
   | 'high_contrast'
   | 'natural'
-  | 'clean_background';
+  | 'clean_background'
+  | 'whiteboard'
+  | 'chalkboard'
+  | 'thermal_receipt'
+  | 'stamp_signature';
 
-export type DeblurPreset = 'standard' | 'hd_deblur' | 'ultra_ink';
+export type DeblurPreset = 'standard' | 'hd_deblur' | 'ultra_ink' | 'custom';
 
 export interface ImageAdjustments {
   brightness: number; // -100 to 100
@@ -26,8 +30,17 @@ export interface ImageAdjustments {
   saturation: number; // -100 to 100
   sharpness: number; // 0 to 100
   threshold: number; // 0 to 255 (used in bw/clean modes)
-  deblurStrength?: number; // 0 to 100 (3-stage de-blur & ink restoration strength)
+  deblurStrength?: number; // 0 to 100 (master 3-stage de-blur & ink restoration strength)
   deblurPreset?: DeblurPreset;
+  illuminationStrength?: number; // 0 to 100 (Stage 1: 35x35 Illumination Division)
+  deconvolutionStrength?: number; // 0 to 100 (Stage 2: Dual-Scale Wiener Deconvolution)
+  shockFilterStrength?: number; // 0 to 100 (Stage 3: Morphological Shock-Filter Ink Restoration)
+  deskewAngle?: number; // -15 to +15 degrees fine text-line straightening
+  glareReduction?: number; // 0 to 100 specular reflection & lamp hotspot suppression
+  fingerRemoval?: number; // 0 to 100 border-connected finger/thumb detection & paper inpainting
+  moireRemoval?: number; // 0 to 100 chromatic & periodic screen-grid descreening
+  bleedThroughSuppression?: number; // 0 to 100 reverse-side ink show-through suppression
+  creaseFlattening?: number; // 0 to 100 anisotropic linear fold-crease shadow flattening
 }
 
 export const DEFAULT_ADJUSTMENTS: ImageAdjustments = {
@@ -38,6 +51,15 @@ export const DEFAULT_ADJUSTMENTS: ImageAdjustments = {
   threshold: 145,
   deblurStrength: 25,
   deblurPreset: 'standard',
+  illuminationStrength: 25,
+  deconvolutionStrength: 25,
+  shockFilterStrength: 25,
+  deskewAngle: 0,
+  glareReduction: 0,
+  fingerRemoval: 0,
+  moireRemoval: 0,
+  bleedThroughSuppression: 0,
+  creaseFlattening: 0,
 };
 
 export interface PageAnnotation {
@@ -53,6 +75,8 @@ export interface PageAnnotation {
   fontSize?: number;
 }
 
+export type SpineSide = 'left' | 'right' | 'both';
+
 export interface ScanPage {
   id: string;
   pageNumber: number;
@@ -62,6 +86,8 @@ export interface ScanPage {
   height: number;
   quad: QuadPoints; // normalized 0..1 corners on original image
   edgeCurves?: QuadPoints; // normalized 0..1 curved mid-edge points [TM, RM, BM, LM]
+  spineStretch?: number; // 0 to 100 (3D vertical curvature & book-spine foreshortening compensation)
+  spineSide?: SpineSide; // which margin has cylindrical book-spine foreshortening
   rotation: 0 | 90 | 180 | 270;
   filter: FilterPreset;
   adjustments: ImageAdjustments;
@@ -81,6 +107,102 @@ export type DocumentType =
   | 'Business Card'
   | 'Certificate'
   | 'General';
+
+export type TagColorKey =
+  | 'crimson'
+  | 'amber'
+  | 'emerald'
+  | 'cobalt'
+  | 'violet'
+  | 'teal'
+  | 'rose'
+  | 'slate';
+
+export interface ColorTagDefinition {
+  id: string;
+  label: string;
+  color: TagColorKey;
+}
+
+export const TAG_COLOR_PALETTE: Record<
+  TagColorKey,
+  { label: string; dotHex: string; textLight: string; textDark: string; activeBg: string; border: string }
+> = {
+  crimson: {
+    label: 'Crimson',
+    dotHex: '#DC2626',
+    textLight: '#991B1B',
+    textDark: '#FCA5A5',
+    activeBg: 'rgba(220, 38, 38, 0.12)',
+    border: 'rgba(220, 38, 38, 0.42)',
+  },
+  amber: {
+    label: 'Amber',
+    dotHex: '#D97706',
+    textLight: '#92400E',
+    textDark: '#FCD34D',
+    activeBg: 'rgba(217, 119, 6, 0.12)',
+    border: 'rgba(217, 119, 6, 0.42)',
+  },
+  emerald: {
+    label: 'Emerald',
+    dotHex: '#059669',
+    textLight: '#065F46',
+    textDark: '#6EE7B7',
+    activeBg: 'rgba(5, 150, 105, 0.12)',
+    border: 'rgba(5, 150, 105, 0.42)',
+  },
+  cobalt: {
+    label: 'Cobalt',
+    dotHex: '#2563EB',
+    textLight: '#1E40AF',
+    textDark: '#93C5FD',
+    activeBg: 'rgba(37, 99, 235, 0.12)',
+    border: 'rgba(37, 99, 235, 0.42)',
+  },
+  violet: {
+    label: 'Violet',
+    dotHex: '#7C3AED',
+    textLight: '#5B21B6',
+    textDark: '#C4B5FD',
+    activeBg: 'rgba(124, 58, 237, 0.12)',
+    border: 'rgba(124, 58, 237, 0.42)',
+  },
+  teal: {
+    label: 'Teal',
+    dotHex: '#0D9488',
+    textLight: '#115E59',
+    textDark: '#5EEAD4',
+    activeBg: 'rgba(13, 148, 136, 0.12)',
+    border: 'rgba(13, 148, 136, 0.42)',
+  },
+  rose: {
+    label: 'Rose',
+    dotHex: '#E11D48',
+    textLight: '#9F1239',
+    textDark: '#FDA4AF',
+    activeBg: 'rgba(225, 29, 72, 0.12)',
+    border: 'rgba(225, 29, 72, 0.42)',
+  },
+  slate: {
+    label: 'Slate',
+    dotHex: '#475569',
+    textLight: '#334155',
+    textDark: '#CBD5E1',
+    activeBg: 'rgba(71, 85, 105, 0.14)',
+    border: 'rgba(71, 85, 105, 0.42)',
+  },
+};
+
+export const DEFAULT_COLOR_TAGS: ColorTagDefinition[] = [
+  { id: 'urgent', label: 'Urgent', color: 'crimson' },
+  { id: 'tax-deductible', label: 'Tax Deductible', color: 'emerald' },
+  { id: 'reimbursable', label: 'Reimbursable', color: 'amber' },
+  { id: 'signed', label: 'Signed', color: 'cobalt' },
+  { id: 'needs-review', label: 'Needs Review', color: 'violet' },
+];
+
+export type SmartFilterId = 'recent_7d' | 'large_500kb' | 'untagged' | 'has_tables';
 
 export interface ExtractedEntities {
   emails: string[];
@@ -186,6 +308,7 @@ export interface DocumentRecord {
   createdAt: number;
   updatedAt: number;
   intelligence: DocumentIntelligence;
+  thumbnailDataUrl?: string;
   watermark?: WatermarkConfig;
   metadata?: {
     author?: string;
@@ -209,6 +332,8 @@ export type PdfPageSize = 'auto' | 'A4' | 'A3' | 'Letter' | 'Legal' | 'Custom';
 export interface PdfExportOptions {
   quality: PdfQualityPreset;
   customQuality?: number; // 0.2..1.0
+  targetMaxBytes?: number; // Optional portal upload cap (e.g. 512_000, 1_048_576, 2_097_152)
+  smartMonochrome?: boolean; // Auto-encode B&W/text scans as lossless 1-bit monochrome PNG (default true)
   pageSize: PdfPageSize;
   customWidthPt?: number;
   customHeightPt?: number;
@@ -249,6 +374,7 @@ export interface UserSettings {
   vaultConfigured: boolean;
   vaultSalt?: string;
   vaultVerifier?: string;
+  customTags?: ColorTagDefinition[];
   usage: UsageMetrics;
 }
 

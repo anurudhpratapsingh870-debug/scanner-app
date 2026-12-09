@@ -12,12 +12,14 @@ import {
   Lock,
   PenTool,
   Receipt,
+  ScanLine,
   Scissors,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { UpgradeToolsPanel } from './UpgradeToolsPanel';
-import type { DocumentRecord, SignatureAsset, UserSettings } from '../types/document';
+import { OpticalCaptureLabPanel } from './OpticalCaptureLabPanel';
+import type { DocumentRecord, ScanPage, SignatureAsset, UserSettings } from '../types/document';
 import {
   buildPdfFromDocument,
   inspectPdfMetadata,
@@ -29,7 +31,7 @@ import {
 } from '../pdf/pdfEngine';
 import { computeTextDiff } from '../ocr/localIntelligence';
 import { checkEntitlement } from '../entitlements/entitlementManager';
-import { formatBytes } from '../storage/documentDb';
+import { formatBytes, hydrateDocumentPages } from '../storage/documentDb';
 
 interface PdfToolsViewProps {
   documents: DocumentRecord[];
@@ -39,9 +41,11 @@ interface PdfToolsViewProps {
   onSaveSignature: (sig: SignatureAsset) => void;
   onDeleteSignature: (id: string) => void;
   onImportImagesAsDoc: (files: FileList) => void;
+  onCreateDocumentFromPages: (pages: ScanPage[], titleHint: string, openInEditor: boolean) => void;
 }
 
 type ToolId =
+  | 'optical_lab'
   | 'office'
   | 'idbook'
   | 'expenses'
@@ -62,9 +66,11 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
   onSaveSignature,
   onDeleteSignature,
   onImportImagesAsDoc,
+  onCreateDocumentFromPages,
 }) => {
   const activeDocs = useMemo(() => documents.filter((d) => !d.trashed), [documents]);
   const validTools: ToolId[] = [
+    'optical_lab',
     'office',
     'idbook',
     'expenses',
@@ -80,7 +86,7 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
   const [activeTool, setActiveTool] = useState<ToolId>(
     initialTool && validTools.includes(initialTool as ToolId)
       ? (initialTool as ToolId)
-      : 'expenses'
+      : 'optical_lab'
   );
 
   // Merge state
@@ -96,6 +102,7 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
   // Compress state
   const [compressDocId, setCompressDocId] = useState<string>(activeDocs[0]?.id ?? '');
   const [compressPreset, setCompressPreset] = useState<'low' | 'balanced' | 'high'>('low');
+  const [compressTargetBytes, setCompressTargetBytes] = useState<number>(0);
   const [compressStats, setCompressStats] = useState<{ before: number; after: number } | null>(null);
 
   // PDF to images state
@@ -131,6 +138,7 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
     if (
       initialTool &&
       [
+        'optical_lab',
         'office',
         'idbook',
         'expenses',
@@ -149,6 +157,7 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
   }, [initialTool]);
 
   const tools: { id: ToolId; label: string; desc: string; icon: React.ComponentType<{ className?: string }> }[] = [
+    { id: 'optical_lab', label: 'Optical Capture Lab', desc: 'Multi-receipt split & panorama stitch', icon: ScanLine },
     { id: 'expenses', label: 'Expense Tracker', desc: 'Receipts, tax & CSV/XLSX', icon: Receipt },
     { id: 'office', label: 'Word & Excel', desc: 'Export .docx & .xlsx files', icon: FileSpreadsheet },
     { id: 'idbook', label: 'ID & Book Split', desc: '2-side ID A4 & book spread', icon: BookOpen },
@@ -178,7 +187,8 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
     setBusy(true);
     try {
       const binaries: Uint8Array[] = [];
-      for (const d of chosenDocs) {
+      for (const rawDoc of chosenDocs) {
+        const d = await hydrateDocumentPages(rawDoc);
         binaries.push(
           await buildPdfFromDocument(d, {
             quality: 'balanced',
@@ -219,7 +229,8 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
     }
     setBusy(true);
     try {
-      const fullBytes = await buildPdfFromDocument(doc, {
+      const hydratedDoc = await hydrateDocumentPages(doc);
+      const fullBytes = await buildPdfFromDocument(hydratedDoc, {
         quality: 'high',
         pageSize: 'A4',
         searchableOcrLayer: true,
@@ -240,12 +251,14 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
   const handleCompress = async () => {
     setErrorMsg(null);
     setStatusMessage(null);
-    const doc = activeDocs.find((d) => d.id === compressDocId);
-    if (!doc) return;
+    const rawDoc = activeDocs.find((d) => d.id === compressDocId);
+    if (!rawDoc) return;
     setBusy(true);
     try {
+      const doc = await hydrateDocumentPages(rawDoc);
       const origPdf = await buildPdfFromDocument(doc, {
         quality: 'original',
+        smartMonochrome: false,
         pageSize: 'A4',
         searchableOcrLayer: false,
         includePageNumbers: false,
@@ -253,6 +266,8 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
       });
       const compressedPdf = await buildPdfFromDocument(doc, {
         quality: compressPreset,
+        targetMaxBytes: compressTargetBytes > 0 ? compressTargetBytes : undefined,
+        smartMonochrome: true,
         pageSize: 'A4',
         searchableOcrLayer: true,
         includePageNumbers: false,
@@ -269,25 +284,32 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
   };
 
   // Export pages to JPG/PNG
-  const handleExportImages = () => {
-    const doc = activeDocs.find((d) => d.id === imgExportDocId);
-    if (!doc) return;
-    const ext = imgExportFormat === 'image/png' ? 'png' : 'jpg';
-    doc.pages.forEach((pg) => {
-      const a = document.createElement('a');
-      a.href = pg.processedDataUrl;
-      a.download = `${doc.title.replace(/\.pdf$/i, '')}_page_${pg.pageNumber}.${ext}`;
-      a.click();
-    });
-    setStatusMessage(`Exported ${doc.pages.length} ${ext.toUpperCase()} image(s)`);
+  const handleExportImages = async () => {
+    const rawDoc = activeDocs.find((d) => d.id === imgExportDocId);
+    if (!rawDoc) return;
+    setBusy(true);
+    try {
+      const doc = await hydrateDocumentPages(rawDoc);
+      const ext = imgExportFormat === 'image/png' ? 'png' : 'jpg';
+      doc.pages.forEach((pg) => {
+        const a = document.createElement('a');
+        a.href = pg.processedDataUrl || pg.originalDataUrl;
+        a.download = `${doc.title.replace(/\.pdf$/i, '')}_page_${pg.pageNumber}.${ext}`;
+        a.click();
+      });
+      setStatusMessage(`Exported ${doc.pages.length} ${ext.toUpperCase()} image(s)`);
+    } finally {
+      setBusy(false);
+    }
   };
 
   // Metadata inspection
   const handleInspectLibraryDoc = async () => {
-    const doc = activeDocs.find((d) => d.id === metaDocId);
-    if (!doc) return;
+    const rawDoc = activeDocs.find((d) => d.id === metaDocId);
+    if (!rawDoc) return;
     setBusy(true);
     try {
+      const doc = await hydrateDocumentPages(rawDoc);
       const bytes = await buildPdfFromDocument(doc, {
         quality: 'balanced',
         pageSize: 'A4',
@@ -596,9 +618,27 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
                   onChange={(e) => setCompressPreset(e.target.value as 'low' | 'balanced' | 'high')}
                   className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
                 >
-                  <option value="low">Maximum Compression (Smallest Size)</option>
+                  <option value="low">Maximum Compression (1-Bit B&amp;W + Smallest Size)</option>
                   <option value="balanced">Balanced (Recommended)</option>
                   <option value="high">High Quality (Archival)</option>
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label htmlFor="compress-target-cap" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Optional Portal File-Size Limit (Auto-Fit Binary Search)
+                </label>
+                <select
+                  id="compress-target-cap"
+                  data-testid="tools-compress-target-cap"
+                  value={compressTargetBytes}
+                  onChange={(e) => setCompressTargetBytes(Number(e.target.value))}
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
+                >
+                  <option value={0}>Use Preset Only (Smart Monochrome Auto-Enabled)</option>
+                  <option value={250 * 1024}>Fit Under 250 KB (Strict Form Upload)</option>
+                  <option value={500 * 1024}>Fit Under 500 KB (Portal Limit)</option>
+                  <option value={1024 * 1024}>Fit Under 1 MB (Email / HR Portal)</option>
+                  <option value={2 * 1024 * 1024}>Fit Under 2 MB (Multi-Page Pack)</option>
                 </select>
               </div>
             </div>
@@ -968,6 +1008,20 @@ export const PdfToolsView: React.FC<PdfToolsViewProps> = ({
               </div>
             )}
           </div>
+        )}
+        {/* OPTICAL CAPTURE LAB: Multi-Receipt Auto-Split & Long-Receipt Panorama Stitcher */}
+        {activeTool === 'optical_lab' && (
+          <OpticalCaptureLabPanel
+            onCreateDocumentFromPages={onCreateDocumentFromPages}
+            onStatus={(msg) => {
+              setErrorMsg(null);
+              setStatusMessage(msg);
+            }}
+            onError={(msg) => {
+              setStatusMessage(null);
+              setErrorMsg(msg);
+            }}
+          />
         )}
         {/* UPGRADE STUDIO TOOLS: Word & Excel, ID Two-Side & Book Split, Expense Tracker */}
         {(activeTool === 'office' || activeTool === 'idbook' || activeTool === 'expenses') && (

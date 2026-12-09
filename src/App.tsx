@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   FolderOpen,
@@ -18,10 +18,12 @@ import {
   type VaultEntry,
 } from './types/document';
 import {
+  capImageDataUrlToArchivalDpi,
   deleteDocumentPermanently,
   deleteSignature,
   deleteVaultEntry,
   formatBytes,
+  hydrateDocumentPages,
   loadAllDocuments,
   loadSettings,
   loadSignatures,
@@ -30,6 +32,7 @@ import {
   saveSettings,
   saveSignature,
   saveVaultEntry,
+  StorageQuotaError,
 } from './storage/documentDb';
 import {
   classifyDocument,
@@ -41,8 +44,8 @@ import {
   extractStructuredOcrBlocks,
   suggestSmartFilename,
 } from './ocr/localIntelligence';
-import { imageDataToGrayscale, processPageNonDestructive } from './vision/imageProcessor';
-import { detectDocumentQuadFromGrayscale, FULL_FRAME_QUAD } from './vision/perspective';
+import { detectAutoOrientation, processPageNonDestructive } from './vision/imageProcessor';
+import { detectDocumentQuadFromRgba, FULL_FRAME_QUAD } from './vision/perspective';
 import {
   computeVaultVerifier,
   createVaultVerifier,
@@ -50,14 +53,34 @@ import {
   encryptVaultPayload,
 } from './security/vaultCrypto';
 import { getBatchPageLimit } from './entitlements/entitlementManager';
+import {
+  buildDocumentFromPdfFile,
+  PdfLargeDocumentPromptError,
+  PdfPasswordRequiredError,
+} from './pdf/pdfImporter';
+import { DEFAULT_COLOR_TAGS } from './types/document';
 
 import { HomeView } from './components/HomeView';
-import { DocumentsLibraryView } from './components/DocumentsLibraryView';
-import { PdfToolsView } from './components/PdfToolsView';
-import { AiAssistantView } from './components/AiAssistantView';
-import { ProfileView } from './components/ProfileView';
-import { CameraScannerModal } from './components/CameraScannerModal';
-import { DocumentEditorView } from './components/DocumentEditorView';
+import { PdfImportOptionsModal } from './components/PdfImportOptionsModal';
+
+const DocumentsLibraryView = lazy(() =>
+  import('./components/DocumentsLibraryView').then((m) => ({ default: m.DocumentsLibraryView }))
+);
+const PdfToolsView = lazy(() =>
+  import('./components/PdfToolsView').then((m) => ({ default: m.PdfToolsView }))
+);
+const AiAssistantView = lazy(() =>
+  import('./components/AiAssistantView').then((m) => ({ default: m.AiAssistantView }))
+);
+const ProfileView = lazy(() =>
+  import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const CameraScannerModal = lazy(() =>
+  import('./components/CameraScannerModal').then((m) => ({ default: m.CameraScannerModal }))
+);
+const DocumentEditorView = lazy(() =>
+  import('./components/DocumentEditorView').then((m) => ({ default: m.DocumentEditorView }))
+);
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('home');
@@ -75,6 +98,15 @@ export default function App() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannerInitialMode, setScannerInitialMode] = useState('Document');
   const [scannerAppendDocId, setScannerAppendDocId] = useState<string | null>(null);
+  const [importProgress, setImportProgress] = useState<string | null>(null);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [pdfPrompt, setPdfPrompt] = useState<{
+    file: File;
+    mode: 'password' | 'page_range';
+    totalPages?: number;
+    errorMessage?: string | null;
+    password?: string;
+  } | null>(null);
 
   // Explicit Cloud AI Consent Modal state
   const [consentPromptOpen, setConsentPromptOpen] = useState(false);
@@ -144,28 +176,57 @@ export default function App() {
     consentResolverRef.current = null;
   };
 
+  const persistDocSafely = (doc: DocumentRecord) => {
+    void saveDocument(doc).catch((err: unknown) => {
+      if (err instanceof StorageQuotaError) {
+        setStorageWarning(err.message);
+      }
+    });
+  };
+
   const handleUpdateDocument = (updated: DocumentRecord) => {
     setDocuments((prev) => {
       const exists = prev.some((d) => d.id === updated.id);
       const next = exists ? prev.map((d) => (d.id === updated.id ? updated : d)) : [updated, ...prev];
       return next.sort((a, b) => b.updatedAt - a.updatedAt);
     });
-    void saveDocument(updated);
+    persistDocSafely(updated);
+  };
+
+  const handleEmptyTrash = async () => {
+    const trashedIds = documents.filter((d) => d.trashed).map((d) => d.id);
+    if (trashedIds.length === 0) return;
+    setDocuments((prev) => prev.filter((d) => !d.trashed));
+    await Promise.all(trashedIds.map((id) => deleteDocumentPermanently(id)));
+    setStorageWarning(null);
+  };
+
+  const handleOpenDocument = (docId: string) => {
+    const target = documents.find((d) => d.id === docId);
+    if (!target) return;
+    setEditingDocId(docId);
+    void hydrateDocumentPages(target).then((hydrated) => {
+      if (hydrated !== target) {
+        setDocuments((prev) => prev.map((d) => (d.id === hydrated.id ? hydrated : d)));
+      }
+    });
   };
 
   const handleDuplicateDocument = (docId: string) => {
     const orig = documents.find((d) => d.id === docId);
     if (!orig) return;
-    const now = Date.now();
-    const copy: DocumentRecord = {
-      ...orig,
-      id: `doc-${now}`,
-      title: orig.title.replace(/(\.pdf)?$/i, '_Copy$1'),
-      createdAt: now,
-      updatedAt: now,
-      pages: orig.pages.map((p, i) => ({ ...p, id: `page-${now}-${i}` })),
-    };
-    handleUpdateDocument(copy);
+    void hydrateDocumentPages(orig).then((fullOrig) => {
+      const now = Date.now();
+      const copy: DocumentRecord = {
+        ...fullOrig,
+        id: `doc-${now}`,
+        title: fullOrig.title.replace(/(\.pdf)?$/i, '_Copy$1'),
+        createdAt: now,
+        updatedAt: now,
+        pages: fullOrig.pages.map((p, i) => ({ ...p, id: `page-${now}-${i}` })),
+      };
+      handleUpdateDocument(copy);
+    });
   };
 
   const handleDeletePermanently = (docId: string) => {
@@ -184,6 +245,50 @@ export default function App() {
         return updated;
       })
     );
+  };
+
+  const handleBulkUpdateTags = (ids: string[], addTagIds: string[], removeTagIds: string[]) => {
+    const idSet = new Set(ids);
+    const customDefs = settings.customTags ?? DEFAULT_COLOR_TAGS;
+    const removeTokens = new Set<string>();
+    for (const rid of removeTagIds) {
+      removeTokens.add(rid.toLowerCase());
+      const def = customDefs.find((t) => t.id === rid);
+      if (def) removeTokens.add(def.label.toLowerCase());
+    }
+
+    setDocuments((prev) =>
+      prev.map((d) => {
+        if (!idSet.has(d.id)) return d;
+        const filtered = d.tags.filter((t) => !removeTokens.has(t.toLowerCase()));
+        const existingLower = new Set(filtered.map((t) => t.toLowerCase()));
+        const nextTags = [...filtered];
+        for (const aid of addTagIds) {
+          if (!existingLower.has(aid.toLowerCase())) {
+            nextTags.push(aid);
+            existingLower.add(aid.toLowerCase());
+          }
+        }
+        const updated = { ...d, tags: nextTags, updatedAt: Date.now() };
+        void saveDocument(updated);
+        return updated;
+      })
+    );
+  };
+
+  const handleRestoreLibrary = (restored: {
+    documents: DocumentRecord[];
+    settings: UserSettings;
+    signatures: SignatureAsset[];
+    vaultEntries: VaultEntry[];
+  }) => {
+    setDocuments(restored.documents);
+    setSettings(restored.settings);
+    setSignatures(restored.signatures);
+    setVaultEntries(restored.vaultEntries);
+    setUnlockedVaultDocs(null);
+    vaultPassphraseRef.current = null;
+    setEditingDocId(null);
   };
 
   const createDocumentFromPages = (pages: ScanPage[], modeHint: string): DocumentRecord => {
@@ -275,66 +380,130 @@ export default function App() {
 
   const handleImportFiles = async (files: FileList) => {
     const pages: ScanPage[] = [];
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      if (!file.type.startsWith('image/')) continue;
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const r = new FileReader();
-        r.onload = () => resolve(String(r.result));
-        r.onerror = reject;
-        r.readAsDataURL(file);
-      });
+    let lastImportedPdfDoc: DocumentRecord | null = null;
 
-      const img = new Image();
-      await new Promise<void>((res, rej) => {
-        img.onload = () => res();
-        img.onerror = rej;
-        img.src = dataUrl;
-      });
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const isPdf =
+          file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
 
-      const aw = 180;
-      const ah = Math.max(90, Math.round((img.height / img.width) * aw));
-      const c = document.createElement('canvas');
-      c.width = aw;
-      c.height = ah;
-      const ctx = c.getContext('2d', { willReadFrequently: true });
-      let quad = FULL_FRAME_QUAD;
-      if (ctx) {
-        ctx.drawImage(img, 0, 0, aw, ah);
-        const gray = imageDataToGrayscale(ctx.getImageData(0, 0, aw, ah).data, aw, ah);
-        const det = detectDocumentQuadFromGrayscale(gray, aw, ah);
-        if (det.confidence > 0.5) quad = det.quad;
+        if (isPdf) {
+          setImportProgress(`Importing PDF "${file.name}"…`);
+          try {
+            const pdfDoc = await buildDocumentFromPdfFile(file, {
+              defaultFilter: 'original',
+              promptOverPageLimit: true,
+              onProgress: (current, total) => {
+                setImportProgress(`Importing ${file.name} — page ${current} of ${total}…`);
+              },
+            });
+            handleUpdateDocument(pdfDoc);
+            lastImportedPdfDoc = pdfDoc;
+          } catch (err) {
+            if (err instanceof PdfPasswordRequiredError) {
+              setPdfPrompt({
+                file,
+                mode: 'password',
+                errorMessage: err.reason === 'incorrect_password' ? err.message : null,
+              });
+            } else if (err instanceof PdfLargeDocumentPromptError) {
+              setPdfPrompt({
+                file,
+                mode: 'page_range',
+                totalPages: err.totalPages,
+              });
+            } else {
+              setImportProgress(
+                err instanceof Error ? `PDF import failed: ${err.message}` : `Could not import ${file.name}`
+              );
+              window.setTimeout(() => setImportProgress(null), 3500);
+            }
+          }
+          continue;
+        }
+
+        if (!file.type.startsWith('image/')) continue;
+        setImportProgress(`Importing image ${file.name}…`);
+        const rawDataUrl = await new Promise<string>((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(String(r.result));
+          r.onerror = reject;
+          r.readAsDataURL(file);
+        });
+
+        // Cap 12MP-48MP phone imports to 300-DPI archival ceiling (2600px) to prevent RAM/disk bloat
+        const capped = await capImageDataUrlToArchivalDpi(rawDataUrl);
+        const dataUrl = capped.dataUrl;
+
+        const img = new Image();
+        await new Promise<void>((res, rej) => {
+          img.onload = () => res();
+          img.onerror = rej;
+          img.src = dataUrl;
+        });
+
+        const aw = 180;
+        const ah = Math.max(90, Math.round((img.height / img.width) * aw));
+        const c = document.createElement('canvas');
+        c.width = aw;
+        c.height = ah;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        let quad = FULL_FRAME_QUAD;
+        let edgeCurves = undefined;
+        let autoRotation: 0 | 90 | 180 | 270 = 0;
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, aw, ah);
+          const rgba = ctx.getImageData(0, 0, aw, ah).data;
+          const det = detectDocumentQuadFromRgba(rgba, aw, ah);
+          if (det.confidence > 0.48) {
+            quad = det.quad;
+            edgeCurves = det.edgeCurves;
+          }
+          const orient = detectAutoOrientation(rgba, aw, ah);
+          if (orient.rotationDelta !== 0 && orient.confidence >= 0.65) {
+            autoRotation = orient.rotationDelta;
+          }
+          c.width = 0;
+          c.height = 0;
+        }
+
+        const filter = settings.autoEnhanceOnImport ? settings.defaultFilter : 'original';
+        const processed = await processPageNonDestructive(dataUrl, {
+          quad,
+          edgeCurves,
+          rotation: autoRotation,
+          filter,
+          adjustments: { ...DEFAULT_ADJUSTMENTS },
+        });
+
+        pages.push({
+          id: `page-${Date.now()}-${i}`,
+          pageNumber: i + 1,
+          originalDataUrl: dataUrl,
+          processedDataUrl: processed.dataUrl,
+          width: processed.width,
+          height: processed.height,
+          quad,
+          edgeCurves,
+          rotation: autoRotation,
+          filter,
+          adjustments: { ...DEFAULT_ADJUSTMENTS },
+          ocrText: '',
+          annotations: [],
+          createdAt: Date.now(),
+        });
       }
 
-      const filter = settings.autoEnhanceOnImport ? settings.defaultFilter : 'original';
-      const processed = await processPageNonDestructive(dataUrl, {
-        quad,
-        rotation: 0,
-        filter,
-        adjustments: { ...DEFAULT_ADJUSTMENTS },
-      });
-
-      pages.push({
-        id: `page-${Date.now()}-${i}`,
-        pageNumber: i + 1,
-        originalDataUrl: dataUrl,
-        processedDataUrl: processed.dataUrl,
-        width: processed.width,
-        height: processed.height,
-        quad,
-        rotation: 0,
-        filter,
-        adjustments: { ...DEFAULT_ADJUSTMENTS },
-        ocrText: '',
-        annotations: [],
-        createdAt: Date.now(),
-      });
-    }
-
-    if (pages.length > 0) {
-      const newDoc = createDocumentFromPages(pages, 'Document');
-      handleUpdateDocument(newDoc);
-      setEditingDocId(newDoc.id);
+      if (pages.length > 0) {
+        const newDoc = createDocumentFromPages(pages, 'Document');
+        handleUpdateDocument(newDoc);
+        setEditingDocId(newDoc.id);
+      } else if (lastImportedPdfDoc) {
+        setEditingDocId(lastImportedPdfDoc.id);
+      }
+    } finally {
+      setImportProgress(null);
     }
   };
 
@@ -373,8 +542,9 @@ export default function App() {
   const handleMoveToVault = async (docId: string): Promise<boolean> => {
     const pass = vaultPassphraseRef.current;
     if (!pass) return false;
-    const doc = documents.find((d) => d.id === docId);
-    if (!doc) return false;
+    const rawDoc = documents.find((d) => d.id === docId);
+    if (!rawDoc) return false;
+    const doc = await hydrateDocumentPages(rawDoc);
 
     const encrypted = await encryptVaultPayload(JSON.stringify(doc), pass);
     const entry: VaultEntry = {
@@ -417,12 +587,17 @@ export default function App() {
 
   const editingDoc = editingDocId ? documents.find((d) => d.id === editingDocId) ?? null : null;
 
-  const navItems: { id: AppTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-    { id: 'home', label: 'Home', icon: Home },
-    { id: 'documents', label: 'Documents', icon: FolderOpen },
-    { id: 'tools', label: 'Tools', icon: Wrench },
-    { id: 'ai', label: 'AI Assistant', icon: Sparkles },
-    { id: 'profile', label: 'Profile', icon: User },
+  const navItems: {
+    id: AppTab;
+    label: string;
+    shortLabel: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    { id: 'home', label: 'Home', shortLabel: 'Home', icon: Home },
+    { id: 'documents', label: 'Documents', shortLabel: 'Docs', icon: FolderOpen },
+    { id: 'tools', label: 'Tools', shortLabel: 'Tools', icon: Wrench },
+    { id: 'ai', label: 'AI Assistant', shortLabel: 'AI', icon: Sparkles },
+    { id: 'profile', label: 'Profile', shortLabel: 'Profile', icon: User },
   ];
 
   const pageTitles: Record<AppTab, string> = {
@@ -485,99 +660,220 @@ export default function App() {
           className={
             editingDoc
               ? 'flex-1 w-full min-h-0'
-              : 'flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-28'
+              : 'flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-32'
           }
         >
           {loading ? (
             <div className="py-16 text-center text-sm text-zinc-500">Loading NOVA SCAN library…</div>
-          ) : editingDoc ? (
-            <DocumentEditorView
-              doc={editingDoc}
-              settings={settings}
-              signatures={signatures}
-              onBack={() => setEditingDocId(null)}
-              onUpdateDocument={handleUpdateDocument}
-              onAddScanPage={(docId) => {
-                setScannerAppendDocId(docId);
-                setScannerInitialMode('Document');
-                setScannerOpen(true);
-              }}
-              onIncrementUsage={(field) => incrementUsage(field)}
-              onRequestCloudConsent={requestCloudConsent}
-            />
-          ) : activeTab === 'home' ? (
-            <HomeView
-              documents={documents}
-              vaultCount={vaultEntries.length}
-              settings={settings}
-              onOpenScanner={(mode) => {
-                setScannerAppendDocId(null);
-                setScannerInitialMode(mode || 'Document');
-                setScannerOpen(true);
-              }}
-              onImportFiles={(files) => void handleImportFiles(files)}
-              onOpenDocument={(id) => setEditingDocId(id)}
-              onToggleFavorite={(id) => {
-                const target = documents.find((d) => d.id === id);
-                if (target) handleUpdateDocument({ ...target, favorite: !target.favorite });
-              }}
-              onNavigateTab={(tab, toolId) => {
-                setActiveToolHint(toolId);
-                setActiveTab(tab);
-              }}
-            />
-          ) : activeTab === 'documents' ? (
-            <DocumentsLibraryView
-              documents={documents}
-              vaultEntries={vaultEntries}
-              unlockedVaultDocs={unlockedVaultDocs}
-              settings={settings}
-              onOpenDocument={(id) => setEditingDocId(id)}
-              onUpdateDocument={handleUpdateDocument}
-              onDuplicateDocument={handleDuplicateDocument}
-              onDeletePermanently={handleDeletePermanently}
-              onBulkUpdate={handleBulkUpdate}
-              onSetupVaultPin={handleSetupVaultPin}
-              onUnlockVault={handleUnlockVault}
-              onLockVault={handleLockVault}
-              onMoveToVault={handleMoveToVault}
-              onRestoreFromVault={handleRestoreFromVault}
-            />
-          ) : activeTab === 'tools' ? (
-            <PdfToolsView
-              documents={documents}
-              signatures={signatures}
-              settings={settings}
-              initialTool={activeToolHint}
-              onSaveSignature={handleSaveSignature}
-              onDeleteSignature={handleDeleteSignature}
-              onImportImagesAsDoc={(files) => void handleImportFiles(files)}
-            />
-          ) : activeTab === 'ai' ? (
-            <AiAssistantView
-              documents={documents}
-              settings={settings}
-              onUpdateDocument={handleUpdateDocument}
-              onIncrementUsage={(field) => incrementUsage(field)}
-              onRequestCloudConsent={requestCloudConsent}
-            />
           ) : (
-            <ProfileView
-              settings={settings}
-              documents={documents}
-              vaultCount={vaultEntries.length}
-              onUpdateSettings={updateSettings}
-            />
+            <Suspense
+              fallback={
+                <div className="py-20 text-center text-sm text-zinc-500 dark:text-zinc-400">
+                  Loading studio module…
+                </div>
+              }
+            >
+              {editingDoc ? (
+                <DocumentEditorView
+                  doc={editingDoc}
+                  settings={settings}
+                  signatures={signatures}
+                  onBack={() => setEditingDocId(null)}
+                  onUpdateDocument={handleUpdateDocument}
+                  onAddScanPage={(docId) => {
+                    setScannerAppendDocId(docId);
+                    setScannerInitialMode('Document');
+                    setScannerOpen(true);
+                  }}
+                  onIncrementUsage={(field) => incrementUsage(field)}
+                  onRequestCloudConsent={requestCloudConsent}
+                />
+              ) : activeTab === 'home' ? (
+                <HomeView
+                  documents={documents}
+                  vaultCount={vaultEntries.length}
+                  settings={settings}
+                  onOpenScanner={(mode) => {
+                    setScannerAppendDocId(null);
+                    setScannerInitialMode(mode || 'Document');
+                    setScannerOpen(true);
+                  }}
+                  onImportFiles={(files) => void handleImportFiles(files)}
+                  onOpenDocument={handleOpenDocument}
+                  onToggleFavorite={(id) => {
+                    const target = documents.find((d) => d.id === id);
+                    if (target) handleUpdateDocument({ ...target, favorite: !target.favorite });
+                  }}
+                  onNavigateTab={(tab, toolId) => {
+                    setActiveToolHint(toolId);
+                    setActiveTab(tab);
+                  }}
+                />
+              ) : activeTab === 'documents' ? (
+                <DocumentsLibraryView
+                  documents={documents}
+                  vaultEntries={vaultEntries}
+                  unlockedVaultDocs={unlockedVaultDocs}
+                  settings={settings}
+                  onOpenDocument={handleOpenDocument}
+                  onUpdateDocument={handleUpdateDocument}
+                  onDuplicateDocument={handleDuplicateDocument}
+                  onDeletePermanently={handleDeletePermanently}
+                  onBulkUpdate={handleBulkUpdate}
+                  onBulkUpdateTags={handleBulkUpdateTags}
+                  onUpdateSettings={updateSettings}
+                  onImportFiles={(files) => void handleImportFiles(files)}
+                  onSetupVaultPin={handleSetupVaultPin}
+                  onUnlockVault={handleUnlockVault}
+                  onLockVault={handleLockVault}
+                  onMoveToVault={handleMoveToVault}
+                  onRestoreFromVault={handleRestoreFromVault}
+                />
+              ) : activeTab === 'tools' ? (
+                <PdfToolsView
+                  documents={documents}
+                  signatures={signatures}
+                  settings={settings}
+                  initialTool={activeToolHint}
+                  onSaveSignature={handleSaveSignature}
+                  onDeleteSignature={handleDeleteSignature}
+                  onImportImagesAsDoc={(files) => void handleImportFiles(files)}
+                  onCreateDocumentFromPages={(pages, titleHint, openInEditor) => {
+                    const modeHint = titleHint.toLowerCase().includes('receipt')
+                      ? 'Receipt'
+                      : 'Document';
+                    const baseDoc = createDocumentFromPages(pages, modeHint);
+                    const uniqueDoc: DocumentRecord = {
+                      ...baseDoc,
+                      id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      title: `${titleHint}_${new Date().toISOString().slice(0, 10)}`,
+                    };
+                    handleUpdateDocument(uniqueDoc);
+                    if (openInEditor) {
+                      setEditingDocId(uniqueDoc.id);
+                    }
+                  }}
+                />
+              ) : activeTab === 'ai' ? (
+                <AiAssistantView
+                  documents={documents}
+                  settings={settings}
+                  onUpdateDocument={handleUpdateDocument}
+                  onIncrementUsage={(field) => incrementUsage(field)}
+                  onRequestCloudConsent={requestCloudConsent}
+                />
+              ) : (
+                <ProfileView
+                  settings={settings}
+                  documents={documents}
+                  vaultCount={vaultEntries.length}
+                  onUpdateSettings={updateSettings}
+                  onRestoreLibrary={handleRestoreLibrary}
+                  onEmptyTrash={handleEmptyTrash}
+                />
+              )}
+            </Suspense>
           )}
         </main>
       </div>
+
+      {storageWarning && (
+        <div
+          data-testid="storage-quota-banner"
+          role="alert"
+          className="fixed top-20 left-1/2 -translate-x-1/2 z-50 max-w-lg w-[calc(100%-2rem)] px-4 py-3 rounded-2xl bg-red-600 text-white text-xs font-medium shadow-2xl flex items-center justify-between gap-3"
+        >
+          <span>{storageWarning}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingDocId(null);
+                setActiveTab('profile');
+                setStorageWarning(null);
+              }}
+              className="px-2.5 py-1 rounded-full bg-white text-red-700 font-semibold whitespace-nowrap cursor-pointer"
+            >
+              Storage Health
+            </button>
+            <button
+              type="button"
+              onClick={() => setStorageWarning(null)}
+              className="px-2 py-1 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {importProgress && (
+        <div
+          data-testid="import-progress-banner"
+          className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-full bg-[#0B0B0D] dark:bg-[#E0531E] text-white text-xs font-semibold shadow-xl"
+        >
+          {importProgress}
+        </div>
+      )}
+
+      {pdfPrompt && (
+        <PdfImportOptionsModal
+          fileName={pdfPrompt.file.name}
+          mode={pdfPrompt.mode}
+          totalPages={pdfPrompt.totalPages}
+          errorMessage={pdfPrompt.errorMessage}
+          onCancel={() => setPdfPrompt(null)}
+          onConfirm={async ({ password, pageRange }) => {
+            const current = pdfPrompt;
+            const nextPassword = password ?? current.password;
+            setPdfPrompt(null);
+            setImportProgress(`Importing PDF "${current.file.name}"…`);
+            try {
+              const pdfDoc = await buildDocumentFromPdfFile(current.file, {
+                defaultFilter: 'original',
+                password: nextPassword,
+                pageRange,
+                promptOverPageLimit: !pageRange,
+                onProgress: (cur, tot) => {
+                  setImportProgress(`Importing ${current.file.name} — page ${cur} of ${tot}…`);
+                },
+              });
+              handleUpdateDocument(pdfDoc);
+              setEditingDocId(pdfDoc.id);
+            } catch (err) {
+              if (err instanceof PdfPasswordRequiredError) {
+                setPdfPrompt({
+                  file: current.file,
+                  mode: 'password',
+                  errorMessage: err.message,
+                });
+              } else if (err instanceof PdfLargeDocumentPromptError) {
+                setPdfPrompt({
+                  file: current.file,
+                  mode: 'page_range',
+                  totalPages: err.totalPages,
+                  password: nextPassword,
+                });
+              } else {
+                setImportProgress(
+                  err instanceof Error ? `PDF import failed: ${err.message}` : `Could not import ${current.file.name}`
+                );
+                window.setTimeout(() => setImportProgress(null), 3500);
+                return;
+              }
+            } finally {
+              setImportProgress(null);
+            }
+          }}
+        />
+      )}
 
       {/* Always-Active Floating Frosted Obsidian Bottom Dock (Android Material 3 Nav) */}
       {!editingDoc && (
         <div className="fixed bottom-4 inset-x-4 z-40 pointer-events-none flex justify-center">
           <nav
             aria-label="Primary navigation"
-            className="pointer-events-auto w-full max-w-md h-16 px-2.5 rounded-full bg-white/95 dark:bg-[#1A1616]/95 backdrop-blur-md border border-black/[0.06] dark:border-white/[0.08] shadow-xl shadow-black/15 grid grid-cols-5 items-center"
+            className="pointer-events-auto w-full max-w-[460px] h-[68px] px-2.5 rounded-full bg-white/95 dark:bg-[#1A1616]/95 backdrop-blur-md border border-black/[0.06] dark:border-white/[0.08] shadow-xl shadow-black/15 grid grid-cols-5 items-center"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -590,16 +886,25 @@ export default function App() {
                   aria-label={item.label}
                   aria-current={active ? 'page' : undefined}
                   title={item.label}
-                  className="min-h-[48px] flex flex-col items-center justify-center cursor-pointer"
+                  className="min-h-[52px] flex flex-col items-center justify-center gap-0.5 cursor-pointer group"
                 >
                   <span
-                    className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors ${
+                    className={`px-3.5 py-1 rounded-full flex items-center justify-center transition-colors ${
                       active
                         ? 'bg-[#0B0B0D] text-white dark:bg-[#E0531E] dark:text-white shadow-sm'
-                        : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                        : 'text-zinc-500 dark:text-zinc-400 group-hover:text-zinc-900 dark:group-hover:text-white'
                     }`}
                   >
-                    <Icon className="w-5 h-5" />
+                    <Icon className="w-[18px] h-[18px]" />
+                  </span>
+                  <span
+                    className={`text-[10px] leading-none font-semibold tracking-tight transition-colors ${
+                      active
+                        ? 'text-[#111114] dark:text-white'
+                        : 'text-zinc-500 dark:text-zinc-400 group-hover:text-zinc-900 dark:group-hover:text-white'
+                    }`}
+                  >
+                    {item.shortLabel}
                   </span>
                 </button>
               );
@@ -610,17 +915,25 @@ export default function App() {
 
       {/* Full-Screen Camera Scanner Modal */}
       {scannerOpen && (
-        <CameraScannerModal
-          initialMode={scannerInitialMode}
-          defaultFilter={settings.defaultFilter}
-          autoCaptureDefault={settings.autoCaptureEnabled}
-          batchPageLimit={getBatchPageLimit(settings.subscriptionTier)}
-          onClose={() => {
-            setScannerOpen(false);
-            setScannerAppendDocId(null);
-          }}
-          onCompleteCapture={handleCompleteCapture}
-        />
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center text-white text-sm">
+              Initializing Optical Scanner…
+            </div>
+          }
+        >
+          <CameraScannerModal
+            initialMode={scannerInitialMode}
+            defaultFilter={settings.defaultFilter}
+            autoCaptureDefault={settings.autoCaptureEnabled}
+            batchPageLimit={getBatchPageLimit(settings.subscriptionTier)}
+            onClose={() => {
+              setScannerOpen(false);
+              setScannerAppendDocId(null);
+            }}
+            onCompleteCapture={handleCompleteCapture}
+          />
+        </Suspense>
       )}
 
       {/* Explicit Cloud AI Upload Consent Dialog */}

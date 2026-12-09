@@ -5,6 +5,7 @@ import {
   Bookmark,
   Check,
   Columns2,
+  Compass,
   Copy,
   Crop,
   Download,
@@ -13,8 +14,10 @@ import {
   FileSpreadsheet,
   FileText,
   Highlighter,
+  Keyboard,
   PenTool,
   Plus,
+  Redo2,
   RotateCcw,
   RotateCw,
   ScanText,
@@ -22,7 +25,9 @@ import {
   Sliders,
   Trash2,
   Type as TypeIcon,
+  Undo2,
   Wand2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -36,17 +41,23 @@ import {
   type QuadPoints,
   type ScanPage,
   type SignatureAsset,
+  type SpineSide,
   type UserSettings,
 } from '../types/document';
 import {
+  type DeblurStageConfig,
+  detectAutoOrientation,
+  detectFineDeskewAngle,
   FILTER_PRESETS,
-  imageDataToGrayscale,
   loadImageElement,
   processPageNonDestructive,
+  resolveDeblurStageStrengths,
+  runThreeStageDeblurOnPage,
 } from '../vision/imageProcessor';
 import {
+  buildCoonsPatchMesh16x16,
   buildCurvedQuadSvgPath,
-  detectDocumentQuadFromGrayscale,
+  detectDocumentQuadFromRgba,
   getDefaultEdgeCurves,
   hasCurvedEdges,
   IDENTITY_QUAD,
@@ -64,11 +75,13 @@ import {
 import { triggerFileDownload } from '../pdf/pdfEngine';
 import { buildDocxFromDocument, buildXlsxFromDocument } from '../export/officeExporter';
 import { runCloudOcrAndIntelligence } from '../services/aiService';
+import { mergeOfflineOcrIntoDocument, runOfflineOcrOnImage } from '../ocr/offlineOcrEngine';
 import { checkEntitlement } from '../entitlements/entitlementManager';
 import { ExportPdfModal } from './ExportPdfModal';
 import { RedactAndFillStage } from './RedactAndFillStage';
 import { OcrStudioPanel } from './OcrStudioPanel';
 import { MagnifierLoupe } from './MagnifierLoupe';
+import { BeforeAfterComparisonSlider } from './BeforeAfterComparisonSlider';
 
 interface DocumentEditorViewProps {
   doc: DocumentRecord;
@@ -110,14 +123,15 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   // Interactive Before / After comparison curtain state
   const [showBeforeAfter, setShowBeforeAfter] = useState(false);
   const [beforeAfterSplit, setBeforeAfterSplit] = useState(50); // 0..100%
-  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const previewStageRef = useRef<HTMLDivElement>(null);
 
-  // Crop state (draggable 4 corners + 4 curved mid-edge handles on original image)
+  // Crop state (draggable 4 corners + 4 curved mid-edge handles + 3D book-spine foreshortening)
   const [cropQuad, setCropQuad] = useState<QuadPoints>(doc.pages[0]?.quad ?? IDENTITY_QUAD);
   const [cropEdgeCurves, setCropEdgeCurves] = useState<QuadPoints>(() =>
     doc.pages[0]?.edgeCurves ?? getDefaultEdgeCurves(doc.pages[0]?.quad ?? IDENTITY_QUAD)
   );
+  const [cropSpineStretch, setCropSpineStretch] = useState<number>(doc.pages[0]?.spineStretch ?? 0);
+  const [cropSpineSide, setCropSpineSide] = useState<SpineSide>(doc.pages[0]?.spineSide ?? 'left');
   const [activeCropHandle, setActiveCropHandle] = useState<{
     kind: 'corner' | 'edge';
     index: 0 | 1 | 2 | 3;
@@ -135,11 +149,22 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const [annotationText, setAnnotationText] = useState('Approved');
   const [selectedSigId, setSelectedSigId] = useState<string>(signatures[0]?.id ?? '');
 
-  // Processing & OCR feedback
+  // Processing, Undo/Redo history, 60fps slider coalescing & OCR feedback
   const [isProcessing, setIsProcessing] = useState(false);
+  const [batchDeblurProgress, setBatchDeblurProgress] = useState<string | null>(null);
   const [ocrLoading, setOcrLoading] = useState(false);
+  const [offlineOcrLoading, setOfflineOcrLoading] = useState(false);
+  const [offlineOcrProgress, setOfflineOcrProgress] = useState<string | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [historyPast, setHistoryPast] = useState<ScanPage[][]>([]);
+  const [historyFuture, setHistoryFuture] = useState<ScanPage[][]>([]);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+
+  // Optimistic local slider draft + 45ms trailing debounce coalescer + monotonic job sequence guard
+  const [draftAdjustments, setDraftAdjustments] = useState<ImageAdjustments | null>(null);
+  const renderSeqRef = useRef(0);
+  const sliderTimerRef = useRef<number | null>(null);
 
   const activePage: ScanPage | undefined = doc.pages[activeIndex] ?? doc.pages[0];
 
@@ -158,12 +183,28 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   }, [doc.id, doc.title]);
 
   useEffect(() => {
+    setHistoryPast([]);
+    setHistoryFuture([]);
+  }, [doc.id]);
+
+  useEffect(() => {
     if (activePage) {
       setCropQuad(activePage.quad);
       setCropEdgeCurves(activePage.edgeCurves ?? getDefaultEdgeCurves(activePage.quad));
+      setCropSpineStretch(activePage.spineStretch ?? 0);
+      setCropSpineSide(activePage.spineSide ?? 'left');
       setSelectedBlockId(null);
+      setDraftAdjustments(null);
     }
   }, [activePage?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (sliderTimerRef.current !== null) {
+        window.clearTimeout(sliderTimerRef.current);
+      }
+    };
+  }, []);
 
   // Initialize Clean Up canvas whenever entering cleanup mode
   useEffect(() => {
@@ -204,29 +245,87 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       0
     );
 
+  const commitPagesWithHistory = (nextPages: ScanPage[]) => {
+    setHistoryPast((prev) => [...prev.slice(-19), doc.pages]);
+    setHistoryFuture([]);
+    onUpdateDocument({
+      ...doc,
+      pages: nextPages,
+      sizeBytes: estimateDocSize(nextPages),
+      updatedAt: Date.now(),
+    });
+  };
+
+  const handleUndo = () => {
+    if (historyPast.length === 0) return;
+    const previousPages = historyPast[historyPast.length - 1];
+    setHistoryPast((prev) => prev.slice(0, -1));
+    setHistoryFuture((prev) => [...prev.slice(-19), doc.pages]);
+    setDraftAdjustments(null);
+    onUpdateDocument({
+      ...doc,
+      pages: previousPages,
+      sizeBytes: estimateDocSize(previousPages),
+      updatedAt: Date.now(),
+    });
+    setActiveIndex((idx) => Math.min(idx, Math.max(0, previousPages.length - 1)));
+    showToast('Undid last edit');
+  };
+
+  const handleRedo = () => {
+    if (historyFuture.length === 0) return;
+    const nextPages = historyFuture[historyFuture.length - 1];
+    setHistoryFuture((prev) => prev.slice(0, -1));
+    setHistoryPast((prev) => [...prev.slice(-19), doc.pages]);
+    setDraftAdjustments(null);
+    onUpdateDocument({
+      ...doc,
+      pages: nextPages,
+      sizeBytes: estimateDocSize(nextPages),
+      updatedAt: Date.now(),
+    });
+    setActiveIndex((idx) => Math.min(idx, Math.max(0, nextPages.length - 1)));
+    showToast('Redid edit');
+  };
+
   const reprocessPage = async (
     pageIdx: number,
-    patch: Partial<Pick<ScanPage, 'quad' | 'edgeCurves' | 'rotation' | 'filter' | 'adjustments'>>,
+    patch: Partial<
+      Pick<
+        ScanPage,
+        'quad' | 'edgeCurves' | 'spineStretch' | 'spineSide' | 'rotation' | 'filter' | 'adjustments'
+      >
+    >,
     tier: 'proxy' | 'full' = 'proxy'
   ) => {
     const target = doc.pages[pageIdx];
     if (!target) return;
+    const seq = ++renderSeqRef.current;
     setIsProcessing(true);
     try {
       const nextQuad = patch.quad ?? target.quad;
       const nextEdgeCurves = patch.edgeCurves ?? target.edgeCurves;
+      const nextSpineStretch = patch.spineStretch ?? target.spineStretch ?? 0;
+      const nextSpineSide = patch.spineSide ?? target.spineSide ?? 'left';
       const nextRot = patch.rotation ?? target.rotation;
       const nextFilter = patch.filter ?? target.filter;
       const nextAdj = patch.adjustments ?? target.adjustments;
 
-      const processed = await processPageNonDestructive(target.originalDataUrl, {
+      const srcUrl = target.originalDataUrl || target.processedDataUrl;
+      if (!srcUrl) return;
+      const processed = await processPageNonDestructive(srcUrl, {
         quad: nextQuad,
         edgeCurves: nextEdgeCurves,
+        spineStretch: nextSpineStretch,
+        spineSide: nextSpineSide,
         rotation: nextRot,
         filter: nextFilter,
         adjustments: nextAdj,
         tier,
+        jobKey: tier === 'proxy' ? 'editor-preview' : undefined,
       });
+
+      if (seq !== renderSeqRef.current) return;
 
       const updatedPages = doc.pages.map((p, i) =>
         i === pageIdx
@@ -234,6 +333,8 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
               ...p,
               quad: nextQuad,
               edgeCurves: nextEdgeCurves,
+              spineStretch: nextSpineStretch,
+              spineSide: nextSpineSide,
               rotation: nextRot,
               filter: nextFilter,
               adjustments: nextAdj,
@@ -244,13 +345,239 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           : p
       );
 
-      onUpdateDocument({
-        ...doc,
-        pages: updatedPages,
-        sizeBytes: estimateDocSize(updatedPages),
-        updatedAt: Date.now(),
-      });
+      commitPagesWithHistory(updatedPages);
     } finally {
+      if (seq === renderSeqRef.current) {
+        setIsProcessing(false);
+      }
+    }
+  };
+
+  const handleAutoDeskew = async () => {
+    if (!activePage || isProcessing) return;
+    setIsProcessing(true);
+    try {
+      const srcUrl = activePage.processedDataUrl || activePage.originalDataUrl;
+      if (!srcUrl) return;
+      const img = await loadImageElement(srcUrl);
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+      const scale = Math.min(1, 420 / Math.max(srcW, srcH, 1));
+      const aw = Math.max(64, Math.round(srcW * scale));
+      const ah = Math.max(64, Math.round(srcH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = aw;
+      canvas.height = ah;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, aw, ah);
+      const imgData = ctx.getImageData(0, 0, aw, ah);
+      canvas.width = 0;
+      canvas.height = 0;
+
+      const { angleDeg: detected } = detectFineDeskewAngle(imgData.data, aw, ah);
+      const effectiveAdj = draftAdjustments ?? activePage.adjustments;
+      const currentAngle = effectiveAdj.deskewAngle ?? 0;
+      // Add detected residual tilt to any already-applied deskew angle, clamped to ±15°
+      const nextAngle = Math.max(
+        -15,
+        Math.min(15, Math.round((currentAngle + detected) * 10) / 10)
+      );
+
+      if (Math.abs(detected) < 0.2) {
+        showToast('Text lines are already straight (0.0°)');
+        setIsProcessing(false);
+        return;
+      }
+
+      setDraftAdjustments(null);
+      await reprocessPage(activeIndex, {
+        adjustments: { ...effectiveAdj, deskewAngle: nextAngle },
+      });
+      showToast(`Auto-straightened text lines (${nextAngle > 0 ? '+' : ''}${nextAngle.toFixed(1)}°)`);
+    } catch {
+      setIsProcessing(false);
+      showToast('Could not detect line skew on this page');
+    }
+  };
+
+  const handleAutoOrient = async () => {
+    if (!activePage || isProcessing) return;
+    setIsProcessing(true);
+    try {
+      const srcUrl = activePage.processedDataUrl || activePage.originalDataUrl;
+      if (!srcUrl) return;
+      const img = await loadImageElement(srcUrl);
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+      const scale = Math.min(1, 320 / Math.max(srcW, srcH, 1));
+      const aw = Math.max(64, Math.round(srcW * scale));
+      const ah = Math.max(64, Math.round(srcH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = aw;
+      canvas.height = ah;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, aw, ah);
+      const imgData = ctx.getImageData(0, 0, aw, ah);
+      canvas.width = 0;
+      canvas.height = 0;
+
+      const res = detectAutoOrientation(imgData.data, aw, ah);
+      if (res.rotationDelta === 0) {
+        setIsProcessing(false);
+        showToast(`Page already upright (${Math.round(res.confidence * 100)}% confidence)`);
+        return;
+      }
+
+      const nextRotation = ((activePage.rotation + res.rotationDelta) % 360) as 0 | 90 | 180 | 270;
+      await reprocessPage(activeIndex, { rotation: nextRotation });
+      showToast(`Auto-oriented ${res.rotationDelta}° CW (${res.reason})`);
+    } catch {
+      setIsProcessing(false);
+      showToast('Could not determine page orientation');
+    }
+  };
+
+  const triggerThreeStageDeblur = async (
+    pageIdx: number,
+    stageConfig: DeblurStageConfig,
+    sharpnessOverride?: number,
+    toastLabel?: string
+  ) => {
+    const target = doc.pages[pageIdx];
+    if (!target) return;
+    const seq = ++renderSeqRef.current;
+    setIsProcessing(true);
+    try {
+      const baseAdjustments: ImageAdjustments =
+        typeof sharpnessOverride === 'number'
+          ? { ...target.adjustments, sharpness: sharpnessOverride }
+          : target.adjustments;
+
+      const srcUrl = target.originalDataUrl || target.processedDataUrl;
+      if (!srcUrl) return;
+      const result = await runThreeStageDeblurOnPage(srcUrl, {
+        quad: target.quad,
+        edgeCurves: target.edgeCurves,
+        spineStretch: target.spineStretch,
+        spineSide: target.spineSide,
+        rotation: target.rotation,
+        filter: target.filter,
+        baseAdjustments,
+        stageConfig,
+        tier: 'proxy',
+      });
+
+      if (seq !== renderSeqRef.current) return;
+
+      const updatedPages = doc.pages.map((p, i) =>
+        i === pageIdx
+          ? {
+              ...p,
+              adjustments: result.appliedAdjustments,
+              processedDataUrl: result.dataUrl,
+              width: result.width,
+              height: result.height,
+            }
+          : p
+      );
+
+      commitPagesWithHistory(updatedPages);
+
+      if (toastLabel) {
+        showToast(toastLabel);
+      }
+    } finally {
+      if (seq === renderSeqRef.current) {
+        setIsProcessing(false);
+      }
+    }
+  };
+
+  const scheduleAdjustmentsUpdate = (nextAdj: ImageAdjustments) => {
+    setDraftAdjustments(nextAdj);
+    if (sliderTimerRef.current !== null) {
+      window.clearTimeout(sliderTimerRef.current);
+    }
+    const targetIdx = activeIndex;
+    sliderTimerRef.current = window.setTimeout(() => {
+      sliderTimerRef.current = null;
+      void reprocessPage(targetIdx, { adjustments: nextAdj }).then(() => {
+        setDraftAdjustments((curr) => (curr === nextAdj ? null : curr));
+      });
+    }, 45);
+  };
+
+  const scheduleThreeStageDeblur = (stageConfig: DeblurStageConfig) => {
+    if (!activePage) return;
+    const base = draftAdjustments ?? activePage.adjustments;
+    const nextDraft: ImageAdjustments = {
+      ...base,
+      deblurStrength: stageConfig.overallStrength,
+      illuminationStrength: stageConfig.illuminationStrength,
+      deconvolutionStrength: stageConfig.deconvolutionStrength,
+      shockFilterStrength: stageConfig.shockFilterStrength,
+    };
+    setDraftAdjustments(nextDraft);
+    if (sliderTimerRef.current !== null) {
+      window.clearTimeout(sliderTimerRef.current);
+    }
+    const targetIdx = activeIndex;
+    sliderTimerRef.current = window.setTimeout(() => {
+      sliderTimerRef.current = null;
+      void triggerThreeStageDeblur(targetIdx, stageConfig).then(() => {
+        setDraftAdjustments((curr) => (curr === nextDraft ? null : curr));
+      });
+    }, 45);
+  };
+
+  const applyThreeStageDeblurToAllPages = async (
+    stageConfig: DeblurStageConfig,
+    sharpnessValue: number
+  ) => {
+    setIsProcessing(true);
+    try {
+      const updatedPages: ScanPage[] = [];
+      for (let i = 0; i < doc.pages.length; i++) {
+        const page = doc.pages[i];
+        setBatchDeblurProgress(`Restoring page ${i + 1}/${doc.pages.length}…`);
+        const srcUrl = page.originalDataUrl || page.processedDataUrl;
+        if (!srcUrl) {
+          updatedPages.push(page);
+          continue;
+        }
+        const result = await runThreeStageDeblurOnPage(srcUrl, {
+          quad: page.quad,
+          edgeCurves: page.edgeCurves,
+          spineStretch: page.spineStretch,
+          spineSide: page.spineSide,
+          rotation: page.rotation,
+          filter: page.filter,
+          baseAdjustments: {
+            ...page.adjustments,
+            sharpness: sharpnessValue,
+          },
+          stageConfig,
+          tier: 'proxy',
+        });
+        updatedPages.push({
+          ...page,
+          adjustments: result.appliedAdjustments,
+          processedDataUrl: result.dataUrl,
+          width: result.width,
+          height: result.height,
+        });
+        // Yield to UI loop between pages so 20-100 page batches stay responsive
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      commitPagesWithHistory(updatedPages);
+      const resolved = resolveDeblurStageStrengths(stageConfig);
+      showToast(
+        `Applied 3-Stage De-Blur (${resolved.illuminationStrength}/${resolved.deconvolutionStrength}/${resolved.shockFilterStrength}%) to all ${updatedPages.length} pages`
+      );
+    } finally {
+      setBatchDeblurProgress(null);
       setIsProcessing(false);
     }
   };
@@ -260,9 +587,16 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     try {
       const updatedPages: ScanPage[] = [];
       for (const page of doc.pages) {
-        const processed = await processPageNonDestructive(page.originalDataUrl, {
+        const srcUrl = page.originalDataUrl || page.processedDataUrl;
+        if (!srcUrl) {
+          updatedPages.push(page);
+          continue;
+        }
+        const processed = await processPageNonDestructive(srcUrl, {
           quad: page.quad,
           edgeCurves: page.edgeCurves,
+          spineStretch: page.spineStretch,
+          spineSide: page.spineSide,
           rotation: page.rotation,
           filter,
           adjustments,
@@ -334,7 +668,9 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
 
   const handleAutoDetectCrop = async () => {
     if (!activePage) return;
-    const img = await loadImageElement(activePage.originalDataUrl);
+    const srcUrl = activePage.originalDataUrl || activePage.processedDataUrl;
+    if (!srcUrl) return;
+    const img = await loadImageElement(srcUrl);
     const c = document.createElement('canvas');
     const aw = 200;
     const ah = Math.max(100, Math.round((img.height / img.width) * aw));
@@ -343,8 +679,10 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     const ctx = c.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
     ctx.drawImage(img, 0, 0, aw, ah);
-    const gray = imageDataToGrayscale(ctx.getImageData(0, 0, aw, ah).data, aw, ah);
-    const det = detectDocumentQuadFromGrayscale(gray, aw, ah);
+    const rgba = ctx.getImageData(0, 0, aw, ah).data;
+    const det = detectDocumentQuadFromRgba(rgba, aw, ah);
+    c.width = 0;
+    c.height = 0;
     setCropQuad(det.quad);
     setCropEdgeCurves(det.edgeCurves);
     showToast(`Detected 8-node boundaries (${Math.round(det.confidence * 100)}% confidence)`);
@@ -375,12 +713,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     const updatedPages = doc.pages.map((p, i) =>
       i === activeIndex ? { ...p, processedDataUrl: cleanedUrl } : p
     );
-    onUpdateDocument({
-      ...doc,
-      pages: updatedPages,
-      sizeBytes: estimateDocSize(updatedPages),
-      updatedAt: Date.now(),
-    });
+    commitPagesWithHistory(updatedPages);
     setEditorMode('view');
     showToast('Saved page cleanup');
   };
@@ -449,7 +782,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     const updatedPages = doc.pages.map((p, i) =>
       i === activeIndex ? { ...p, annotations: [...p.annotations, newAnn!] } : p
     );
-    onUpdateDocument({ ...doc, pages: updatedPages, updatedAt: Date.now() });
+    commitPagesWithHistory(updatedPages);
     showToast(`Added ${annotationTool} to page ${activePage.pageNumber}`);
   };
 
@@ -457,7 +790,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     const updatedPages = doc.pages.map((p, i) =>
       i === activeIndex ? { ...p, annotations: p.annotations.filter((a) => a.id !== annId) } : p
     );
-    onUpdateDocument({ ...doc, pages: updatedPages, updatedAt: Date.now() });
+    commitPagesWithHistory(updatedPages);
   };
 
   // Page management operations
@@ -473,7 +806,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     const copy = [...doc.pages];
     [copy[activeIndex], copy[target]] = [copy[target], copy[activeIndex]];
     const renumbered = copy.map((p, i) => ({ ...p, pageNumber: i + 1 }));
-    onUpdateDocument({ ...doc, pages: renumbered, updatedAt: Date.now() });
+    commitPagesWithHistory(renumbered);
     setActiveIndex(target);
   };
 
@@ -487,12 +820,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     const copy = [...doc.pages];
     copy.splice(activeIndex + 1, 0, clone);
     const renumbered = copy.map((p, i) => ({ ...p, pageNumber: i + 1 }));
-    onUpdateDocument({
-      ...doc,
-      pages: renumbered,
-      sizeBytes: estimateDocSize(renumbered),
-      updatedAt: Date.now(),
-    });
+    commitPagesWithHistory(renumbered);
     setActiveIndex(activeIndex + 1);
     showToast('Duplicated page');
   };
@@ -525,7 +853,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     const copy = [...doc.pages];
     copy.splice(activeIndex + 1, 0, blank);
     const renumbered = copy.map((p, i) => ({ ...p, pageNumber: i + 1 }));
-    onUpdateDocument({ ...doc, pages: renumbered, updatedAt: Date.now() });
+    commitPagesWithHistory(renumbered);
     setActiveIndex(activeIndex + 1);
     showToast('Inserted blank page');
   };
@@ -538,12 +866,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     const filtered = doc.pages
       .filter((_, i) => i !== activeIndex)
       .map((p, i) => ({ ...p, pageNumber: i + 1 }));
-    onUpdateDocument({
-      ...doc,
-      pages: filtered,
-      sizeBytes: estimateDocSize(filtered),
-      updatedAt: Date.now(),
-    });
+    commitPagesWithHistory(filtered);
     setActiveIndex(Math.max(0, activeIndex - 1));
   };
 
@@ -552,6 +875,37 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       i === activeIndex ? { ...p, bookmarked: !p.bookmarked } : p
     );
     onUpdateDocument({ ...doc, pages: updatedPages, updatedAt: Date.now() });
+  };
+
+  // Run 100% On-Device Offline OCR (Tesseract WASM — zero cloud uploads, works in Offline-Only Mode)
+  const handleRunOfflineOcr = async () => {
+    if (!activePage || offlineOcrLoading || ocrLoading) return;
+    const srcUrl = activePage.processedDataUrl || activePage.originalDataUrl;
+    if (!srcUrl) return;
+    setOfflineOcrLoading(true);
+    setOfflineOcrProgress('Loading engine…');
+    setOcrError(null);
+    try {
+      const res = await runOfflineOcrOnImage(srcUrl, {
+        onProgress: (p) => {
+          const pct = Math.round(p.progress * 100);
+          setOfflineOcrProgress(pct > 0 ? `${pct}%` : 'Working…');
+        },
+      });
+      const updatedDoc = mergeOfflineOcrIntoDocument(doc, activeIndex, res.text, res.confidence);
+      onUpdateDocument(updatedDoc);
+      const wordCount = res.text.trim() ? res.text.trim().split(/\s+/).length : 0;
+      showToast(
+        wordCount > 0
+          ? `Offline OCR extracted ${wordCount} words (${res.confidence}% conf)`
+          : 'Offline OCR finished — no readable text detected on this page'
+      );
+    } catch (err) {
+      setOcrError(err instanceof Error ? err.message : 'Offline OCR failed to recognize text');
+    } finally {
+      setOfflineOcrLoading(false);
+      setOfflineOcrProgress(null);
+    }
   };
 
   // Run Cloud AI OCR (with explicit consent & entitlement check)
@@ -650,7 +1004,24 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) {
         return;
       }
-      if (e.key === 'ArrowLeft') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (e.key === '?') {
+        e.preventDefault();
+        setShowShortcuts((v) => !v);
+      } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setActiveIndex((idx) => Math.max(0, idx - 1));
       } else if (e.key === 'ArrowRight') {
@@ -673,31 +1044,13 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
         rotateCurrentPage();
       } else if (e.key === 'Escape') {
         setShowBeforeAfter(false);
+        setShowShortcuts(false);
         setEditorMode('view');
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   });
-
-  // Before / After split curtain drag listener
-  useEffect(() => {
-    if (!isDraggingSplit) return;
-    const handleMove = (e: PointerEvent) => {
-      if (!previewStageRef.current) return;
-      const rect = previewStageRef.current.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      const pct = Math.max(4, Math.min(96, ((e.clientX - rect.left) / rect.width) * 100));
-      setBeforeAfterSplit(Math.round(pct));
-    };
-    const handleUp = () => setIsDraggingSplit(false);
-    window.addEventListener('pointermove', handleMove);
-    window.addEventListener('pointerup', handleUp);
-    return () => {
-      window.removeEventListener('pointermove', handleMove);
-      window.removeEventListener('pointerup', handleUp);
-    };
-  }, [isDraggingSplit]);
 
   if (!activePage) return null;
 
@@ -734,7 +1087,90 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="relative flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="inline-flex items-center rounded-xl border border-black/[0.08] dark:border-white/[0.1] bg-[#F4F4F6]/60 dark:bg-[#221D1D] p-0.5">
+            <button
+              type="button"
+              data-testid="editor-undo-btn"
+              disabled={historyPast.length === 0}
+              onClick={handleUndo}
+              title="Undo edit (Ctrl+Z)"
+              aria-label="Undo last edit"
+              className="w-8 h-8 flex items-center justify-center rounded-lg text-neutral-700 dark:text-neutral-200 hover:bg-white dark:hover:bg-[#2E2828] disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              data-testid="editor-redo-btn"
+              disabled={historyFuture.length === 0}
+              onClick={handleRedo}
+              title="Redo edit (Ctrl+Y)"
+              aria-label="Redo edit"
+              className="w-8 h-8 flex items-center justify-center rounded-lg text-neutral-700 dark:text-neutral-200 hover:bg-white dark:hover:bg-[#2E2828] disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            data-testid="editor-shortcuts-btn"
+            onClick={() => setShowShortcuts((v) => !v)}
+            title="Keyboard shortcuts (?)"
+            aria-label="Toggle keyboard shortcuts guide"
+            aria-expanded={showShortcuts}
+            className={`min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+              showShortcuts
+                ? 'border-[#C83E14] bg-[#C83E14]/10 text-[#C83E14] dark:text-[#F49342]'
+                : 'border-black/[0.08] dark:border-white/[0.1] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+            }`}
+          >
+            <Keyboard className="w-4 h-4" />
+          </button>
+
+          {showShortcuts && (
+            <div
+              data-testid="editor-shortcuts-popover"
+              role="dialog"
+              aria-label="Editor keyboard shortcuts"
+              className="absolute right-0 top-12 z-50 w-72 rounded-2xl border border-black/[0.08] dark:border-white/[0.12] bg-white dark:bg-[#191515] shadow-2xl p-4 space-y-2.5"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-display font-semibold text-neutral-900 dark:text-white">
+                  Studio Keyboard Shortcuts
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowShortcuts(false)}
+                  aria-label="Close shortcuts guide"
+                  className="p-1 rounded-lg text-neutral-400 hover:text-neutral-800 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="space-y-1.5 text-[11px]">
+                {[
+                  { keys: '← / →', desc: 'Previous / next page' },
+                  { keys: 'Ctrl + Z', desc: 'Undo last edit' },
+                  { keys: 'Ctrl + Y', desc: 'Redo edit' },
+                  { keys: 'B', desc: 'Before / After slider' },
+                  { keys: 'C', desc: '8-Node curved crop' },
+                  { keys: 'L', desc: 'Live Text OCR overlay' },
+                  { keys: 'R', desc: 'Rotate page 90°' },
+                  { keys: 'Esc', desc: 'Exit active tool' },
+                ].map((row) => (
+                  <div key={row.keys} className="flex items-center justify-between gap-2">
+                    <span className="text-neutral-600 dark:text-neutral-300">{row.desc}</span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-[#F4F4F6] dark:bg-[#262020] border border-black/[0.08] dark:border-white/[0.1] font-mono text-[10px] font-semibold text-neutral-800 dark:text-neutral-200">
+                      {row.keys}
+                    </kbd>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -1012,55 +1448,117 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
             </div>
           )}
 
-          {/* Contextual Sub-Bar for 8-Node Curved Crop */}
+          {/* Contextual Sub-Bar for 8-Node Curved Crop & 3D Spine Foreshortening */}
           {editorMode === 'crop' && (
-            <div className="px-4 py-2 bg-neutral-900 text-white border-b border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-medium">
-                Drag 4 corners or 4 mid-edge diamonds to unwrap curved pages with 16×16 Coons-Patch mesh dewarping.
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleAutoDetectCrop()}
-                  className="px-3 py-1.5 rounded-md bg-neutral-800 border border-neutral-700 text-neutral-100 font-medium cursor-pointer"
-                >
-                  Auto Detect
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCropEdgeCurves(getDefaultEdgeCurves(cropQuad))}
-                  className="px-3 py-1.5 rounded-md bg-neutral-800 border border-neutral-700 text-neutral-100 font-medium cursor-pointer"
-                >
-                  Straighten Curves
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCropQuad(IDENTITY_QUAD);
-                    setCropEdgeCurves(getDefaultEdgeCurves(IDENTITY_QUAD));
-                  }}
-                  className="px-3 py-1.5 rounded-md bg-neutral-800 border border-neutral-700 text-neutral-100 font-medium cursor-pointer"
-                >
-                  Full Frame
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await reprocessPage(activeIndex, {
-                      quad: cropQuad,
-                      edgeCurves: cropEdgeCurves,
-                    });
-                    setEditorMode('view');
-                    showToast(
-                      hasCurvedEdges(cropQuad, cropEdgeCurves)
-                        ? 'Applied 16×16 Coons-Patch curved mesh dewarp'
-                        : 'Applied perspective warp'
-                    );
-                  }}
-                  className="px-3.5 py-1.5 rounded-md bg-[#E0531E] hover:bg-[#C83E14] text-white font-semibold cursor-pointer"
-                >
-                  Apply Crop
-                </button>
+            <div className="px-4 py-2 bg-neutral-900 text-white border-b border-neutral-800 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">
+                  Drag 4 corners or 4 mid-edge diamonds to unwrap curved pages with 16×16 Coons-Patch mesh dewarping.
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleAutoDetectCrop()}
+                    className="px-3 py-1.5 rounded-md bg-neutral-800 border border-neutral-700 text-neutral-100 font-medium cursor-pointer"
+                  >
+                    Auto Detect
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCropEdgeCurves(getDefaultEdgeCurves(cropQuad));
+                      setCropSpineStretch(0);
+                    }}
+                    className="px-3 py-1.5 rounded-md bg-neutral-800 border border-neutral-700 text-neutral-100 font-medium cursor-pointer"
+                  >
+                    Straighten Curves
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCropQuad(IDENTITY_QUAD);
+                      setCropEdgeCurves(getDefaultEdgeCurves(IDENTITY_QUAD));
+                      setCropSpineStretch(0);
+                    }}
+                    className="px-3 py-1.5 rounded-md bg-neutral-800 border border-neutral-700 text-neutral-100 font-medium cursor-pointer"
+                  >
+                    Full Frame
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="apply-crop-btn"
+                    onClick={async () => {
+                      await reprocessPage(activeIndex, {
+                        quad: cropQuad,
+                        edgeCurves: cropEdgeCurves,
+                        spineStretch: cropSpineStretch,
+                        spineSide: cropSpineSide,
+                      });
+                      setEditorMode('view');
+                      showToast(
+                        cropSpineStretch > 0
+                          ? `Applied 16×16 Coons-Patch + ${cropSpineStretch}% ${cropSpineSide} spine stretch`
+                          : hasCurvedEdges(cropQuad, cropEdgeCurves, cropSpineStretch)
+                            ? 'Applied 16×16 Coons-Patch curved mesh dewarp'
+                            : 'Applied perspective warp'
+                      );
+                    }}
+                    className="px-3.5 py-1.5 rounded-md bg-[#E0531E] hover:bg-[#C83E14] text-white font-semibold cursor-pointer"
+                  >
+                    Apply Crop
+                  </button>
+                </div>
+              </div>
+
+              {/* 3D Book-Spine Foreshortening Stretch Controls */}
+              <div className="pt-1.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold text-emerald-300">
+                    3D Book-Spine Foreshortening Stretch:
+                  </span>
+                  <div className="inline-flex rounded-md bg-neutral-800 p-0.5 border border-neutral-700">
+                    {(
+                      [
+                        { id: 'left', label: 'Left Spine' },
+                        { id: 'right', label: 'Right Spine' },
+                        { id: 'both', label: 'Both Sides' },
+                      ] as { id: SpineSide; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`spine-side-${opt.id}`}
+                        onClick={() => setCropSpineSide(opt.id)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                          cropSpineSide === opt.id
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-neutral-300 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="inline-flex items-center gap-2">
+                  <span className="text-[11px] text-neutral-300">Stretch</span>
+                  <input
+                    type="range"
+                    data-testid="slider-spine-stretch"
+                    min={0}
+                    max={100}
+                    value={cropSpineStretch}
+                    onChange={(e) => setCropSpineStretch(Number(e.target.value))}
+                    className="w-32 accent-emerald-500"
+                  />
+                  <span
+                    data-testid="spine-stretch-value"
+                    className="font-mono tabular-nums text-[11px] text-emerald-300 w-9 text-right"
+                  >
+                    {cropSpineStretch}%
+                  </span>
+                </label>
               </div>
             </div>
           )}
@@ -1170,7 +1668,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           {/* Page Stage */}
           <div className="flex-1 overflow-auto p-5 sm:p-6 flex items-start justify-center relative">
             {statusNotice && (
-              <div className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-lg bg-[#111114] text-white text-xs font-medium shadow-lg">
+              <div className="fixed top-16 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-lg bg-[#111114] text-white text-xs font-medium shadow-lg border border-white/10">
                 {statusNotice}
               </div>
             )}
@@ -1198,11 +1696,63 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 >
                   <path
                     d={buildCurvedQuadSvgPath(cropQuad, cropEdgeCurves, 100, 100)}
-                    fill="rgba(16, 185, 129, 0.16)"
+                    fill="rgba(16, 185, 129, 0.14)"
                     stroke="#10B981"
                     strokeWidth="0.7"
                     vectorEffect="non-scaling-stroke"
                   />
+                  {/* Live 3D Coons-Patch + Spine Foreshortening Laser-Grid Preview */}
+                  {hasCurvedEdges(cropQuad, cropEdgeCurves, cropSpineStretch) &&
+                    (() => {
+                      const mesh = buildCoonsPatchMesh16x16(
+                        cropQuad,
+                        cropEdgeCurves,
+                        8,
+                        cropSpineStretch,
+                        cropSpineSide
+                      );
+                      const lines: React.ReactNode[] = [];
+                      // Vertical meridian lines show spine foreshortening compression density
+                      for (let c = 1; c < 8; c++) {
+                        const d = mesh
+                          .map(
+                            (row, r) =>
+                              `${r === 0 ? 'M' : 'L'} ${(row[c].x * 100).toFixed(2)} ${(row[c].y * 100).toFixed(2)}`
+                          )
+                          .join(' ');
+                        lines.push(
+                          <path
+                            key={`mesh-v-${c}`}
+                            d={d}
+                            fill="none"
+                            stroke="rgba(52, 211, 153, 0.55)"
+                            strokeWidth="0.4"
+                            strokeDasharray="1.4 1.2"
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        );
+                      }
+                      // Horizontal baseline lines show vertical page arch unwrapping
+                      for (let r = 1; r < 8; r++) {
+                        const d = mesh[r]
+                          .map(
+                            (pt, c) =>
+                              `${c === 0 ? 'M' : 'L'} ${(pt.x * 100).toFixed(2)} ${(pt.y * 100).toFixed(2)}`
+                          )
+                          .join(' ');
+                        lines.push(
+                          <path
+                            key={`mesh-h-${r}`}
+                            d={d}
+                            fill="none"
+                            stroke="rgba(52, 211, 153, 0.45)"
+                            strokeWidth="0.4"
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        );
+                      }
+                      return lines;
+                    })()}
                 </svg>
 
                 {/* 4 Corner Handles */}
@@ -1309,43 +1859,19 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                   }`}
                 />
 
-                {/* Interactive Before / After Split Comparison Curtain */}
+                {/* Interactive Before / After Split Comparison Slider Component */}
                 {showBeforeAfter && (
-                  <div
-                    data-testid="before-after-comparison-overlay"
-                    className="absolute inset-0 overflow-hidden"
-                  >
-                    <img
-                      src={activePage.originalDataUrl}
-                      alt="Original raw capture before restoration"
-                      style={{
-                        clipPath: `inset(0 ${100 - beforeAfterSplit}% 0 0)`,
-                      }}
-                      className="absolute inset-0 w-full h-full object-cover"
-                    />
-                    <div className="absolute top-3 left-3 px-2 py-0.5 rounded bg-black/80 text-[10px] font-mono font-bold text-amber-300 uppercase tracking-wider">
-                      Before · Raw Capture
-                    </div>
-                    <div className="absolute top-3 right-3 px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/40 text-[10px] font-mono font-bold text-emerald-300 uppercase tracking-wider">
-                      After · 6-Stage Restored
-                    </div>
-                    {/* Draggable Vertical Curtain Divider */}
-                    <div
-                      data-testid="before-after-slider-handle"
-                      onPointerDown={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setIsDraggingSplit(true);
-                      }}
-                      style={{ left: `${beforeAfterSplit}%` }}
-                      className="absolute inset-y-0 -translate-x-1/2 w-8 cursor-ew-resize flex items-center justify-center group"
-                    >
-                      <div className="h-full w-0.5 bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.9)]" />
-                      <div className="absolute top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-emerald-500 border-2 border-white shadow-lg flex items-center justify-center text-white">
-                        <ArrowLeftRight className="w-3.5 h-3.5" />
-                      </div>
-                    </div>
-                  </div>
+                  <BeforeAfterComparisonSlider
+                    beforeImageUrl={activePage.originalDataUrl}
+                    afterImageUrl={activePage.processedDataUrl}
+                    splitPercent={beforeAfterSplit}
+                    onChangeSplitPercent={setBeforeAfterSplit}
+                    stageConfig={resolveDeblurStageStrengths(activePage.adjustments)}
+                    filterLabel={
+                      FILTER_PRESETS.find((f) => f.id === activePage.filter)?.label ??
+                      activePage.filter
+                    }
+                  />
                 )}
 
                 {/* Interactive Live Text Bounding Box Overlay directly on the scanned document */}
@@ -1494,11 +2020,14 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 activePage={activePage}
                 activeIndex={activeIndex}
                 ocrLoading={ocrLoading}
+                offlineOcrLoading={offlineOcrLoading}
+                offlineOcrProgress={offlineOcrProgress}
                 ocrError={ocrError}
                 liveTextOverlayEnabled={liveTextOverlayEnabled}
                 selectedBlockId={selectedBlockId}
                 onToggleLiveTextOverlay={() => setLiveTextOverlayEnabled((v) => !v)}
                 onSelectBlock={(id) => setSelectedBlockId(id)}
+                onRunOfflineOcr={() => void handleRunOfflineOcr()}
                 onRunCloudOcr={() => void handleRunCloudOcr()}
                 onOcrTextChange={handleOcrTextChange}
                 onSelectPageIndex={(idx) => setActiveIndex(idx)}
@@ -1517,7 +2046,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 <div className="space-y-4">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
-                      Scan Enhancement Filters (11)
+                      Scan Enhancement Filters ({FILTER_PRESETS.length})
                     </span>
                     {doc.pages.length > 1 && (
                       <button
@@ -1588,85 +2117,480 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                   </div>
 
                   {/* 3-Stage Extreme De-Blur & Ink Restoration Engine */}
-                  <div className="p-3 rounded-xl border border-[#C83E14]/25 bg-[#C83E14]/[0.05] dark:bg-[#E0531E]/10 space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
-                        3-Stage De-Blur & Ink Restoration
-                      </span>
-                      <span className="font-mono text-[11px] font-bold text-[#C83E14] dark:text-[#F49342]">
-                        {activePage.adjustments.deblurStrength ?? 25}%
-                      </span>
-                    </div>
+                  {(() => {
+                    const effectiveAdj = draftAdjustments ?? activePage.adjustments;
+                    const resolvedStages = resolveDeblurStageStrengths(effectiveAdj);
+                    return (
+                      <div className="p-3 rounded-xl border border-[#C83E14]/25 bg-[#C83E14]/[0.05] dark:bg-[#E0531E]/10 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                            3-Stage De-Blur & Ink Restoration
+                          </span>
+                          <span className="font-mono text-[11px] font-bold text-[#C83E14] dark:text-[#F49342]">
+                            {resolvedStages.overallStrength}%
+                          </span>
+                        </div>
 
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(
-                        [
-                          { id: 'standard', label: 'Standard Crisp', strength: 25, sharpness: 18 },
-                          { id: 'hd_deblur', label: 'HD De-Blur', strength: 65, sharpness: 45 },
-                          { id: 'ultra_ink', label: 'Ultra Ink', strength: 95, sharpness: 75 },
-                        ] as { id: DeblurPreset; label: string; strength: number; sharpness: number }[]
-                      ).map((preset) => {
-                        const isSelected =
-                          (activePage.adjustments.deblurPreset ?? 'standard') === preset.id ||
-                          (activePage.adjustments.deblurStrength ?? 25) === preset.strength;
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            data-testid={`deblur-preset-${preset.id}`}
-                            disabled={isProcessing}
-                            onClick={() => {
-                              const nextAdj: ImageAdjustments = {
-                                ...activePage.adjustments,
-                                deblurPreset: preset.id,
-                                deblurStrength: preset.strength,
-                                sharpness: preset.sharpness,
-                              };
-                              void reprocessPage(activeIndex, { adjustments: nextAdj });
-                              showToast(`Applied ${preset.label} (${preset.strength}% restoration)`);
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {(
+                            [
+                              { id: 'standard', label: 'Standard Crisp', strength: 25, sharpness: 18 },
+                              { id: 'hd_deblur', label: 'HD De-Blur', strength: 65, sharpness: 45 },
+                              { id: 'ultra_ink', label: 'Ultra Ink', strength: 95, sharpness: 75 },
+                            ] as { id: DeblurPreset; label: string; strength: number; sharpness: number }[]
+                          ).map((preset) => {
+                            const isSelected =
+                              (effectiveAdj.deblurPreset ?? 'standard') === preset.id;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                data-testid={`deblur-preset-${preset.id}`}
+                                disabled={isProcessing}
+                                onClick={() => {
+                                  setDraftAdjustments(null);
+                                  void triggerThreeStageDeblur(
+                                    activeIndex,
+                                    {
+                                      overallStrength: preset.strength,
+                                      illuminationStrength: preset.strength,
+                                      deconvolutionStrength: preset.strength,
+                                      shockFilterStrength: preset.strength,
+                                    },
+                                    preset.sharpness,
+                                    `Applied ${preset.label} (${preset.strength}% restoration)`
+                                  );
+                                }}
+                                className={`px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-[#C83E14] text-white border-[#C83E14]'
+                                    : 'bg-white dark:bg-[#1F1A1A] text-neutral-700 dark:text-neutral-200 border-black/[0.08] dark:border-white/[0.1] hover:border-[#C83E14]'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <label
+                              htmlFor="adj-deblurStrength"
+                              className="text-neutral-700 dark:text-neutral-300 font-medium"
+                            >
+                              Master De-Blur & Crispness (0–100)
+                            </label>
+                            <span className="font-mono tabular-nums text-neutral-500">
+                              {resolvedStages.overallStrength}%
+                            </span>
+                          </div>
+                          <input
+                            id="adj-deblurStrength"
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={resolvedStages.overallStrength}
+                            onChange={(e) => {
+                              const val = Number(e.target.value);
+                              scheduleThreeStageDeblur({
+                                overallStrength: val,
+                                illuminationStrength: val,
+                                deconvolutionStrength: val,
+                                shockFilterStrength: val,
+                              });
                             }}
-                            className={`px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
-                              isSelected
-                                ? 'bg-[#C83E14] text-white border-[#C83E14]'
-                                : 'bg-white dark:bg-[#1F1A1A] text-neutral-700 dark:text-neutral-200 border-black/[0.08] dark:border-white/[0.1] hover:border-[#C83E14]'
-                            }`}
-                          >
-                            {preset.label}
-                          </button>
-                        );
-                      })}
-                    </div>
+                            className="w-full accent-[#C83E14]"
+                          />
+                        </div>
 
-                    <div className="space-y-1">
-                      <label
-                        htmlFor="adj-deblurStrength"
-                        className="block text-[11px] text-neutral-600 dark:text-neutral-400"
-                      >
-                        De-Blur & Crispness Intensity (0–100)
-                      </label>
-                      <input
-                        id="adj-deblurStrength"
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={activePage.adjustments.deblurStrength ?? 25}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          const nextAdj: ImageAdjustments = {
-                            ...activePage.adjustments,
-                            deblurStrength: val,
-                            deblurPreset:
-                              val >= 85 ? 'ultra_ink' : val >= 50 ? 'hd_deblur' : 'standard',
-                          };
-                          void reprocessPage(activeIndex, { adjustments: nextAdj });
-                        }}
-                        className="w-full accent-[#C83E14]"
-                      />
-                    </div>
-                    <p className="text-[10px] text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                      Combines 35×35 Illumination Division, Dual-Scale Wiener Deconvolution (noise-gated τ=7), and Morphological Shock-Filter Ink Contraction.
-                    </p>
-                  </div>
+                        {/* Individual Per-Stage Custom Strength Sliders */}
+                        <div className="pt-2 border-t border-[#C83E14]/15 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold text-neutral-700 dark:text-neutral-300">
+                              Custom 3-Stage Parameters
+                            </span>
+                            <button
+                              type="button"
+                              data-testid="trigger-3stage-deblur-btn"
+                              disabled={isProcessing}
+                              onClick={() => {
+                                setDraftAdjustments(null);
+                                void triggerThreeStageDeblur(
+                                  activeIndex,
+                                  {
+                                    overallStrength: resolvedStages.overallStrength,
+                                    illuminationStrength: resolvedStages.illuminationStrength,
+                                    deconvolutionStrength: resolvedStages.deconvolutionStrength,
+                                    shockFilterStrength: resolvedStages.shockFilterStrength,
+                                  },
+                                  undefined,
+                                  `Executed 3-Stage Pipeline (${resolvedStages.illuminationStrength}/${resolvedStages.deconvolutionStrength}/${resolvedStages.shockFilterStrength}%)`
+                                );
+                              }}
+                              className="px-2 py-0.5 rounded bg-[#0B0B0D] dark:bg-[#E0531E] text-white text-[10px] font-semibold cursor-pointer"
+                            >
+                              Run 3-Stage
+                            </button>
+                          </div>
+
+                          {/* Stage 1: Illumination Division */}
+                          <div className="space-y-0.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <label
+                                htmlFor="adj-stage1-illumination"
+                                className="text-neutral-600 dark:text-neutral-400"
+                              >
+                                1. Illumination Division (35×35)
+                              </label>
+                              <span className="font-mono tabular-nums text-[10px] text-neutral-500">
+                                {resolvedStages.illuminationStrength}%
+                              </span>
+                            </div>
+                            <input
+                              id="adj-stage1-illumination"
+                              data-testid="slider-stage1-illumination"
+                              type="range"
+                              min={0}
+                              max={100}
+                              value={resolvedStages.illuminationStrength}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                scheduleThreeStageDeblur({
+                                  overallStrength: resolvedStages.overallStrength,
+                                  illuminationStrength: val,
+                                  deconvolutionStrength: resolvedStages.deconvolutionStrength,
+                                  shockFilterStrength: resolvedStages.shockFilterStrength,
+                                });
+                              }}
+                              className="w-full accent-[#C83E14]"
+                            />
+                          </div>
+
+                          {/* Stage 2: Dual-Scale Deconvolution */}
+                          <div className="space-y-0.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <label
+                                htmlFor="adj-stage2-deconvolution"
+                                className="text-neutral-600 dark:text-neutral-400"
+                              >
+                                2. Dual-Scale Deconvolution (τ=7)
+                              </label>
+                              <span className="font-mono tabular-nums text-[10px] text-neutral-500">
+                                {resolvedStages.deconvolutionStrength}%
+                              </span>
+                            </div>
+                            <input
+                              id="adj-stage2-deconvolution"
+                              data-testid="slider-stage2-deconvolution"
+                              type="range"
+                              min={0}
+                              max={100}
+                              value={resolvedStages.deconvolutionStrength}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                scheduleThreeStageDeblur({
+                                  overallStrength: resolvedStages.overallStrength,
+                                  illuminationStrength: resolvedStages.illuminationStrength,
+                                  deconvolutionStrength: val,
+                                  shockFilterStrength: resolvedStages.shockFilterStrength,
+                                });
+                              }}
+                              className="w-full accent-[#C83E14]"
+                            />
+                          </div>
+
+                          {/* Stage 3: Shock-Filter Ink Restoration */}
+                          <div className="space-y-0.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <label
+                                htmlFor="adj-stage3-shock"
+                                className="text-neutral-600 dark:text-neutral-400"
+                              >
+                                3. Shock-Filter Ink Restoration
+                              </label>
+                              <span className="font-mono tabular-nums text-[10px] text-neutral-500">
+                                {resolvedStages.shockFilterStrength}%
+                              </span>
+                            </div>
+                            <input
+                              id="adj-stage3-shock"
+                              data-testid="slider-stage3-shock"
+                              type="range"
+                              min={0}
+                              max={100}
+                              value={resolvedStages.shockFilterStrength}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                scheduleThreeStageDeblur({
+                                  overallStrength: resolvedStages.overallStrength,
+                                  illuminationStrength: resolvedStages.illuminationStrength,
+                                  deconvolutionStrength: resolvedStages.deconvolutionStrength,
+                                  shockFilterStrength: val,
+                                });
+                              }}
+                              className="w-full accent-[#C83E14]"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Batch Apply 3-Stage De-Blur Across All Pages */}
+                        <div className="pt-2 border-t border-[#C83E14]/15 flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            data-testid="apply-3stage-all-pages-btn"
+                            disabled={isProcessing}
+                            onClick={() =>
+                              void applyThreeStageDeblurToAllPages(
+                                {
+                                  overallStrength: resolvedStages.overallStrength,
+                                  illuminationStrength: resolvedStages.illuminationStrength,
+                                  deconvolutionStrength: resolvedStages.deconvolutionStrength,
+                                  shockFilterStrength: resolvedStages.shockFilterStrength,
+                                },
+                                effectiveAdj.sharpness
+                              )
+                            }
+                            className="w-full py-1.5 px-2.5 rounded-lg bg-[#0B0B0D] dark:bg-[#E0531E] hover:bg-neutral-800 dark:hover:bg-[#C83E14] disabled:opacity-50 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                          >
+                            {batchDeblurProgress
+                              ? batchDeblurProgress
+                              : `Apply 3-Stage Preset to All Pages (${doc.pages.length})`}
+                          </button>
+                        </div>
+
+                        <p className="text-[10px] text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                          Fine-tune each stage independently or batch-restore all pages in this document in one tap.
+                        </p>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Fine Auto-Deskew (±15°), Auto-Orient (0/90/180/270°) & Specular Glare Reduction */}
+                  {(() => {
+                    const effectiveAdj = draftAdjustments ?? activePage.adjustments;
+                    const deskewVal = effectiveAdj.deskewAngle ?? 0;
+                    const glareVal = effectiveAdj.glareReduction ?? 0;
+                    const fingerVal = effectiveAdj.fingerRemoval ?? 0;
+                    const moireVal = effectiveAdj.moireRemoval ?? 0;
+                    const bleedVal = effectiveAdj.bleedThroughSuppression ?? 0;
+                    const creaseVal = effectiveAdj.creaseFlattening ?? 0;
+                    const hasOpticalActive =
+                      fingerVal > 0 || moireVal > 0 || bleedVal > 0 || creaseVal > 0;
+                    return (
+                      <>
+                        <div className="p-3 rounded-xl border border-black/[0.06] dark:border-white/[0.08] bg-[#F7F7F9] dark:bg-white/[0.03] space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                              Orientation, Deskew &amp; Glare
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                data-testid="auto-orient-btn"
+                                disabled={isProcessing}
+                                onClick={() => void handleAutoOrient()}
+                                className="px-2 py-1 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-[#1F1A1A] hover:border-[#C83E14] disabled:opacity-50 text-neutral-800 dark:text-neutral-100 text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                <Compass className="w-3 h-3" />
+                                Auto-Orient
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="auto-deskew-btn"
+                                disabled={isProcessing}
+                                onClick={() => void handleAutoDeskew()}
+                                className="px-2.5 py-1 rounded-lg bg-[#0B0B0D] dark:bg-[#E0531E] hover:bg-neutral-800 dark:hover:bg-[#C83E14] disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                <Wand2 className="w-3 h-3" />
+                                Auto-Deskew
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <label
+                                htmlFor="adj-deskewAngle"
+                                className="text-neutral-700 dark:text-neutral-300 font-medium"
+                              >
+                                Fine Straighten (±15°)
+                              </label>
+                              <span
+                                data-testid="deskew-angle-readout"
+                                className="font-mono tabular-nums text-neutral-500 dark:text-neutral-400"
+                              >
+                                {deskewVal > 0 ? '+' : ''}
+                                {deskewVal.toFixed(1)}°
+                              </span>
+                            </div>
+                            <input
+                              id="adj-deskewAngle"
+                              data-testid="slider-deskew-angle"
+                              type="range"
+                              min={-15}
+                              max={15}
+                              step={0.2}
+                              value={deskewVal}
+                              onChange={(e) => {
+                                scheduleAdjustmentsUpdate({
+                                  ...effectiveAdj,
+                                  deskewAngle: Number(e.target.value),
+                                });
+                              }}
+                              className="w-full accent-[#C83E14]"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <label
+                                htmlFor="adj-glareReduction"
+                                className="text-neutral-700 dark:text-neutral-300 font-medium"
+                              >
+                                Glare &amp; Hotspot Reduction
+                              </label>
+                              <span
+                                data-testid="glare-reduction-readout"
+                                className="font-mono tabular-nums text-neutral-500 dark:text-neutral-400"
+                              >
+                                {glareVal}%
+                              </span>
+                            </div>
+                            <input
+                              id="adj-glareReduction"
+                              data-testid="slider-glare-reduction"
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={2}
+                              value={glareVal}
+                              onChange={(e) => {
+                                scheduleAdjustmentsUpdate({
+                                  ...effectiveAdj,
+                                  glareReduction: Number(e.target.value),
+                                });
+                              }}
+                              className="w-full accent-[#C83E14]"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Optical & Paper Recovery Suite */}
+                        <div
+                          data-testid="optical-recovery-panel"
+                          className="p-3 rounded-xl border border-black/[0.06] dark:border-white/[0.08] bg-[#F7F7F9] dark:bg-white/[0.03] space-y-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                              Optical &amp; Paper Recovery
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                data-testid="optical-compare-toggle"
+                                onClick={() => {
+                                  setEditorMode('view');
+                                  setShowBeforeAfter((v) => !v);
+                                }}
+                                className={`px-2 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
+                                  showBeforeAfter
+                                    ? 'bg-[#C83E14] text-white'
+                                    : 'border border-black/15 dark:border-white/15 bg-white dark:bg-[#1F1A1A] hover:border-[#C83E14] text-neutral-800 dark:text-neutral-100'
+                                }`}
+                              >
+                                <ArrowLeftRight className="w-3 h-3" />
+                                {showBeforeAfter ? 'Split On' : 'Compare Split'}
+                              </button>
+                              {hasOpticalActive && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    scheduleAdjustmentsUpdate({
+                                      ...effectiveAdj,
+                                      fingerRemoval: 0,
+                                      moireRemoval: 0,
+                                      bleedThroughSuppression: 0,
+                                      creaseFlattening: 0,
+                                    })
+                                  }
+                                  className="text-[11px] font-medium text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 cursor-pointer"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {(
+                            [
+                              {
+                                key: 'fingerRemoval',
+                                label: 'Finger & Thumb Edge Removal',
+                                testId: 'slider-finger-removal',
+                                readoutId: 'finger-removal-readout',
+                                val: fingerVal,
+                              },
+                              {
+                                key: 'moireRemoval',
+                                label: 'Moiré & Screen-Grid Removal',
+                                testId: 'slider-moire-removal',
+                                readoutId: 'moire-removal-readout',
+                                val: moireVal,
+                              },
+                              {
+                                key: 'bleedThroughSuppression',
+                                label: 'Double-Sided Bleed-Through',
+                                testId: 'slider-bleed-through',
+                                readoutId: 'bleed-through-readout',
+                                val: bleedVal,
+                              },
+                              {
+                                key: 'creaseFlattening',
+                                label: 'Fold-Crease Shadow Flattening',
+                                testId: 'slider-crease-flattening',
+                                readoutId: 'crease-flattening-readout',
+                                val: creaseVal,
+                              },
+                            ] as const
+                          ).map((item) => (
+                            <div key={item.key} className="space-y-1">
+                              <div className="flex items-center justify-between text-xs">
+                                <label
+                                  htmlFor={`adj-${item.key}`}
+                                  className="text-neutral-700 dark:text-neutral-300 font-medium"
+                                >
+                                  {item.label}
+                                </label>
+                                <span
+                                  data-testid={item.readoutId}
+                                  className="font-mono tabular-nums text-neutral-500 dark:text-neutral-400"
+                                >
+                                  {item.val}%
+                                </span>
+                              </div>
+                              <input
+                                id={`adj-${item.key}`}
+                                data-testid={item.testId}
+                                type="range"
+                                min={0}
+                                max={100}
+                                step={2}
+                                value={item.val}
+                                onChange={(e) => {
+                                  scheduleAdjustmentsUpdate({
+                                    ...effectiveAdj,
+                                    [item.key]: Number(e.target.value),
+                                  });
+                                }}
+                                className="w-full accent-[#C83E14]"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    );
+                  })()}
 
                   {(
                     [
@@ -1676,36 +2600,39 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                       { key: 'sharpness', label: 'Sharpness', min: 0, max: 100 },
                       { key: 'threshold', label: 'B&W Threshold', min: 60, max: 220 },
                     ] as const
-                  ).map((slider) => (
-                    <div key={slider.key} className="space-y-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <label
-                          htmlFor={`adj-${slider.key}`}
-                          className="text-neutral-700 dark:text-neutral-300 font-medium"
-                        >
-                          {slider.label}
-                        </label>
-                        <span className="font-mono tabular-nums text-neutral-500 dark:text-neutral-400">
-                          {activePage.adjustments[slider.key]}
-                        </span>
+                  ).map((slider) => {
+                    const effectiveAdj = draftAdjustments ?? activePage.adjustments;
+                    return (
+                      <div key={slider.key} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <label
+                            htmlFor={`adj-${slider.key}`}
+                            className="text-neutral-700 dark:text-neutral-300 font-medium"
+                          >
+                            {slider.label}
+                          </label>
+                          <span className="font-mono tabular-nums text-neutral-500 dark:text-neutral-400">
+                            {effectiveAdj[slider.key]}
+                          </span>
+                        </div>
+                        <input
+                          id={`adj-${slider.key}`}
+                          type="range"
+                          min={slider.min}
+                          max={slider.max}
+                          value={effectiveAdj[slider.key]}
+                          onChange={(e) => {
+                            const nextAdj = {
+                              ...effectiveAdj,
+                              [slider.key]: Number(e.target.value),
+                            };
+                            scheduleAdjustmentsUpdate(nextAdj);
+                          }}
+                          className="w-full accent-[#C83E14]"
+                        />
                       </div>
-                      <input
-                        id={`adj-${slider.key}`}
-                        type="range"
-                        min={slider.min}
-                        max={slider.max}
-                        value={activePage.adjustments[slider.key]}
-                        onChange={(e) => {
-                          const nextAdj = {
-                            ...activePage.adjustments,
-                            [slider.key]: Number(e.target.value),
-                          };
-                          void reprocessPage(activeIndex, { adjustments: nextAdj });
-                        }}
-                        className="w-full accent-[#C83E14]"
-                      />
-                    </div>
-                  ))}
+                    );
+                  })}
 
                   <p className="text-xs text-neutral-500 dark:text-neutral-400 pt-2 border-t border-black/[0.06] dark:border-white/[0.08]">
                     Original full-resolution capture is preserved so re-filtering never introduces cumulative compression loss.

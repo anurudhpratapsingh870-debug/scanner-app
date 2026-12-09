@@ -1,8 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Check,
   CheckSquare,
   Copy,
+  FileArchive,
   FileText,
   Folder,
   FolderPlus,
@@ -10,18 +12,47 @@ import {
   Layers,
   List,
   Lock,
+  Pencil,
+  Plus,
   RotateCcw,
   Search,
   ShieldCheck,
   Star,
+  Tag,
   Trash2,
   Unlock,
+  Upload,
+  X,
 } from 'lucide-react';
-import type { DocumentRecord, UserSettings, VaultEntry } from '../types/document';
-import { formatBytes } from '../storage/documentDb';
+import {
+  DEFAULT_COLOR_TAGS,
+  TAG_COLOR_PALETTE,
+  type ColorTagDefinition,
+  type DocumentRecord,
+  type DocumentType,
+  type SmartFilterId,
+  type TagColorKey,
+  type UserSettings,
+  type VaultEntry,
+} from '../types/document';
+import { formatBytes, hydrateDocumentPages } from '../storage/documentDb';
+import {
+  computeCategoryCounts,
+  computeSmartFilterCounts,
+  computeTagCounts,
+  filterByScopeAndFolder,
+  filterDocuments,
+  getDocColorTags,
+  libraryThumbnailCache,
+  SMART_FILTER_OPTIONS,
+} from '../storage/libraryFilters';
 import { DocumentSearchIndex } from '../storage/searchIndex';
 import { buildPdfFromDocument, mergePdfBytes, triggerFileDownload } from '../pdf/pdfEngine';
 import { checkEntitlement } from '../entitlements/entitlementManager';
+import { useWindowedRows } from '../hooks/useWindowedRows';
+import { BulkEncryptedZipModal } from './BulkEncryptedZipModal';
+import { BulkTagManagerModal } from './BulkTagManagerModal';
+import { DocumentTagPopover } from './DocumentTagPopover';
 
 interface DocumentsLibraryViewProps {
   documents: DocumentRecord[];
@@ -33,6 +64,9 @@ interface DocumentsLibraryViewProps {
   onDuplicateDocument: (docId: string) => void;
   onDeletePermanently: (docId: string) => void;
   onBulkUpdate: (ids: string[], patch: Partial<DocumentRecord>) => void;
+  onBulkUpdateTags: (ids: string[], addTagIds: string[], removeTagIds: string[]) => void;
+  onUpdateSettings: (patch: Partial<UserSettings>) => void;
+  onImportFiles: (files: FileList) => void;
   onSetupVaultPin: (pin: string) => Promise<void>;
   onUnlockVault: (pin: string) => Promise<boolean>;
   onLockVault: () => void;
@@ -42,6 +76,457 @@ interface DocumentsLibraryViewProps {
 
 type LibraryScope = 'all' | 'favorites' | 'archive' | 'trash' | 'vault';
 type SortKey = 'date' | 'name' | 'size' | 'type';
+
+const COLOR_KEYS = Object.keys(TAG_COLOR_PALETTE) as TagColorKey[];
+
+function useResponsiveGridColumns(): number {
+  const [cols, setCols] = useState<number>(() => {
+    if (typeof window === 'undefined') return 3;
+    if (window.innerWidth >= 1024) return 3;
+    if (window.innerWidth >= 640) return 2;
+    return 1;
+  });
+
+  useEffect(() => {
+    const update = () => {
+      const next = window.innerWidth >= 1024 ? 3 : window.innerWidth >= 640 ? 2 : 1;
+      setCols((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener('resize', update, { passive: true });
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  return cols;
+}
+
+interface CardProps {
+  doc: DocumentRecord;
+  scope: LibraryScope;
+  multiSelect: boolean;
+  isSelected: boolean;
+  isRenaming: boolean;
+  renameDraft: string;
+  colorTags: ColorTagDefinition[];
+  canVault: boolean;
+  onSelectOrOpen: (docId: string) => void;
+  onStartRename: (doc: DocumentRecord) => void;
+  onChangeRenameDraft: (val: string) => void;
+  onCommitRename: (doc: DocumentRecord) => void;
+  onCancelRename: () => void;
+  onOpenTagManager: (docId: string) => void;
+  onUpdateDocument: (doc: DocumentRecord) => void;
+  onDuplicateDocument: (docId: string) => void;
+  onDeletePermanently: (docId: string) => void;
+  onMoveToVaultClick: (doc: DocumentRecord) => void;
+}
+
+const DocumentGridCard = React.memo<CardProps>(
+  ({
+    doc,
+    scope,
+    multiSelect,
+    isSelected,
+    isRenaming,
+    renameDraft,
+    colorTags,
+    onSelectOrOpen,
+    onStartRename,
+    onChangeRenameDraft,
+    onCommitRename,
+    onCancelRename,
+    onOpenTagManager,
+    onUpdateDocument,
+    onDuplicateDocument,
+    onDeletePermanently,
+    onMoveToVaultClick,
+  }) => {
+    const cover = libraryThumbnailCache.resolve(doc);
+
+    return (
+      <div
+        data-testid={`doc-card-${doc.id}`}
+        className={`rounded-3xl border overflow-hidden bg-white dark:bg-[#171414] transition-colors flex flex-col ${
+          isSelected
+            ? 'border-[#C83E14] ring-1 ring-[#C83E14]'
+            : 'border-black/[0.05] dark:border-white/[0.08] hover:border-black/15 dark:hover:border-white/20'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => onSelectOrOpen(doc.id)}
+          aria-label={multiSelect ? `Select ${doc.title}` : `Open ${doc.title}`}
+          className="relative aspect-[16/10] bg-[#EFEFF2] dark:bg-black/40 border-b border-black/[0.04] dark:border-white/[0.06] overflow-hidden cursor-pointer"
+        >
+          {cover && (
+            <img
+              src={cover}
+              alt={doc.title}
+              loading="lazy"
+              decoding="async"
+              className="w-full h-full object-cover object-top"
+            />
+          )}
+          {multiSelect && (
+            <span
+              className={`absolute top-2.5 left-2.5 w-5 h-5 rounded-md border flex items-center justify-center text-xs ${
+                isSelected
+                  ? 'bg-[#C83E14] border-[#C83E14] text-white'
+                  : 'bg-white/90 border-neutral-400'
+              }`}
+            >
+              {isSelected ? '✓' : ''}
+            </span>
+          )}
+        </button>
+
+        <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+          <div className="min-w-0 space-y-1.5">
+            {isRenaming ? (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  autoFocus
+                  data-testid={`rename-input-${doc.id}`}
+                  value={renameDraft}
+                  onChange={(e) => onChangeRenameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      onCommitRename(doc);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      onCancelRename();
+                    }
+                  }}
+                  onBlur={() => onCommitRename(doc)}
+                  aria-label={`Rename ${doc.title}`}
+                  className="flex-1 min-w-0 h-8 px-2.5 rounded-lg border border-[#C83E14] bg-white dark:bg-[#100E0E] text-sm font-semibold text-neutral-950 dark:text-white focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    onCommitRename(doc);
+                  }}
+                  aria-label="Save title"
+                  className="w-8 h-8 rounded-lg bg-[#0B0B0D] dark:bg-[#E0531E] text-white flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onSelectOrOpen(doc.id)}
+                className="w-full text-left min-w-0 cursor-pointer"
+              >
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {doc.title}
+                </h3>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onSelectOrOpen(doc.id)}
+              className="w-full text-left min-w-0 cursor-pointer block"
+            >
+              <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-slate-500 dark:text-slate-400">
+                <span>{doc.docType}</span>
+                <span aria-hidden="true">·</span>
+                <span>{doc.folder}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{doc.pages.length}p</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {doc.intelligence.ocrConfidence ?? 98}% OCR
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{formatBytes(doc.sizeBytes)}</span>
+              </div>
+
+              {/* Unboxed inline color tags (7px swatch dot + clean text, zero static pills) */}
+              {colorTags.length > 0 && (
+                <div
+                  data-testid={`doc-tags-${doc.id}`}
+                  className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-medium text-neutral-600 dark:text-neutral-300"
+                >
+                  {colorTags.map((tag) => {
+                    const swatch = TAG_COLOR_PALETTE[tag.color] ?? TAG_COLOR_PALETTE.slate;
+                    return (
+                      <span key={tag.id} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                        <span
+                          className="w-[7px] h-[7px] rounded-full shrink-0"
+                          style={{ backgroundColor: swatch.dotHex }}
+                        />
+                        <span>{tag.label}</span>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              {doc.pages[0]?.ocrText && (
+                <p className="mt-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
+                  {doc.pages[0].ocrText.split('\n').slice(0, 2).join(' · ')}
+                </p>
+              )}
+            </button>
+          </div>
+
+          {/* Clean Action Row */}
+          <div className="flex items-center justify-between border-t border-slate-100 dark:border-slate-800 pt-2.5 -mb-1">
+            {scope === 'trash' ? (
+              <div className="flex items-center gap-2 w-full">
+                <button
+                  type="button"
+                  onClick={() => onUpdateDocument({ ...doc, trashed: false })}
+                  className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-200 inline-flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Restore
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeletePermanently(doc.id)}
+                  className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg bg-red-50 dark:bg-red-950/60 text-xs font-medium text-red-700 dark:text-red-300 cursor-pointer"
+                >
+                  Delete Forever
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => onUpdateDocument({ ...doc, favorite: !doc.favorite })}
+                    aria-label={`Toggle favorite for ${doc.title}`}
+                    title="Favorite"
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-amber-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Star className={`w-4 h-4 ${doc.favorite ? 'fill-amber-400 text-amber-500' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`tag-doc-${doc.id}`}
+                    onClick={() => onOpenTagManager(doc.id)}
+                    aria-label={`Manage color tags for ${doc.title}`}
+                    title="Manage Color Tags"
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-[#C83E14] dark:hover:text-[#F49342] hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Tag className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`rename-doc-${doc.id}`}
+                    onClick={() => onStartRename(doc)}
+                    aria-label={`Rename ${doc.title}`}
+                    title="Quick Rename (F2)"
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDuplicateDocument(doc.id)}
+                    aria-label={`Duplicate ${doc.title}`}
+                    title="Duplicate"
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Copy className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onMoveToVaultClick(doc)}
+                    aria-label={`Encrypt ${doc.title} into Secure Vault`}
+                    title="Move to Encrypted Vault"
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Lock className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateDocument({ ...doc, archived: !doc.archived })}
+                    aria-label={doc.archived ? `Unarchive ${doc.title}` : `Archive ${doc.title}`}
+                    title={doc.archived ? 'Unarchive' : 'Archive'}
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Archive className="w-4 h-4" />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onUpdateDocument({ ...doc, trashed: true, trashedAt: Date.now() })}
+                  aria-label={`Move ${doc.title} to trash`}
+                  title="Move to Trash"
+                  className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+);
+DocumentGridCard.displayName = 'DocumentGridCard';
+
+const DocumentListRow = React.memo<CardProps>(
+  ({
+    doc,
+    multiSelect,
+    isSelected,
+    isRenaming,
+    renameDraft,
+    colorTags,
+    onSelectOrOpen,
+    onStartRename,
+    onChangeRenameDraft,
+    onCommitRename,
+    onCancelRename,
+    onOpenTagManager,
+    onUpdateDocument,
+  }) => {
+    const cover = libraryThumbnailCache.resolve(doc);
+    return (
+      <div
+        data-testid={`doc-row-${doc.id}`}
+        className={`px-4 py-3 flex items-center justify-between gap-4 hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
+          isSelected ? 'bg-[#C83E14]/[0.05] dark:bg-[#E0531E]/10' : ''
+        }`}
+      >
+        <div className="min-w-0 flex-1 flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => onSelectOrOpen(doc.id)}
+            className="flex items-center gap-3 shrink-0 cursor-pointer"
+          >
+            {multiSelect && (
+              <span
+                className={`w-4 h-4 rounded border flex items-center justify-center text-[10px] shrink-0 ${
+                  isSelected ? 'bg-[#C83E14] border-[#C83E14] text-white' : 'border-slate-400'
+                }`}
+              >
+                {isSelected ? '✓' : ''}
+              </span>
+            )}
+            {cover ? (
+              <img
+                src={cover}
+                alt={doc.title}
+                loading="lazy"
+                decoding="async"
+                className="w-9 h-12 rounded object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+              />
+            ) : (
+              <div className="w-9 h-12 rounded border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-400">
+                <FileText className="w-4 h-4" />
+              </div>
+            )}
+          </button>
+
+          <div className="min-w-0 flex-1">
+            {isRenaming ? (
+              <input
+                type="text"
+                autoFocus
+                data-testid={`rename-input-${doc.id}`}
+                value={renameDraft}
+                onChange={(e) => onChangeRenameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    onCommitRename(doc);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    onCancelRename();
+                  }
+                }}
+                onBlur={() => onCommitRename(doc)}
+                aria-label={`Rename ${doc.title}`}
+                className="w-full max-w-sm h-8 px-2.5 rounded-lg border border-[#C83E14] bg-white dark:bg-[#100E0E] text-sm font-semibold text-neutral-950 dark:text-white focus:outline-none"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => onSelectOrOpen(doc.id)}
+                className="text-left min-w-0 block w-full cursor-pointer"
+              >
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {doc.title}
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5">
+                  <span>{doc.docType}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{doc.folder}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums">{doc.pages.length} pages</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums">{formatBytes(doc.sizeBytes)}</span>
+                  {colorTags.map((tag) => {
+                    const swatch = TAG_COLOR_PALETTE[tag.color] ?? TAG_COLOR_PALETTE.slate;
+                    return (
+                      <span
+                        key={tag.id}
+                        className="inline-flex items-center gap-1 ml-1 text-[11px] font-medium text-neutral-600 dark:text-neutral-300"
+                      >
+                        <span
+                          className="w-[7px] h-[7px] rounded-full"
+                          style={{ backgroundColor: swatch.dotHex }}
+                        />
+                        {tag.label}
+                      </span>
+                    );
+                  })}
+                </div>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => onOpenTagManager(doc.id)}
+            aria-label={`Tags for ${doc.title}`}
+            title="Manage Color Tags"
+            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-md text-slate-400 hover:text-[#C83E14] cursor-pointer"
+          >
+            <Tag className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onStartRename(doc)}
+            aria-label={`Rename ${doc.title}`}
+            title="Quick Rename (F2)"
+            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+          >
+            <Pencil className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onUpdateDocument({ ...doc, favorite: !doc.favorite })}
+            aria-label={`Star ${doc.title}`}
+            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-md text-slate-400 hover:text-amber-500 cursor-pointer"
+          >
+            <Star className={`w-4 h-4 ${doc.favorite ? 'fill-amber-400 text-amber-500' : ''}`} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onUpdateDocument({ ...doc, trashed: true, trashedAt: Date.now() })}
+            aria-label={`Trash ${doc.title}`}
+            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-md text-slate-400 hover:text-red-600 cursor-pointer"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+);
+DocumentListRow.displayName = 'DocumentListRow';
 
 export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
   documents,
@@ -53,6 +538,9 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
   onDuplicateDocument,
   onDeletePermanently,
   onBulkUpdate,
+  onBulkUpdateTags,
+  onUpdateSettings,
+  onImportFiles,
   onSetupVaultPin,
   onUnlockVault,
   onLockVault,
@@ -65,6 +553,14 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
   const [newFolderName, setNewFolderName] = useState('');
   const [showNewFolder, setShowNewFolder] = useState(false);
 
+  // Quick-filter bar state: Categories + Custom Color Tags + Smart Filters
+  const [selectedCategories, setSelectedCategories] = useState<DocumentType[]>([]);
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [selectedSmartFilters, setSelectedSmartFilters] = useState<SmartFilterId[]>([]);
+  const [showNewTagInline, setShowNewTagInline] = useState(false);
+  const [newTagLabel, setNewTagLabel] = useState('');
+  const [newTagColor, setNewTagColor] = useState<TagColorKey>('crimson');
+
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('date');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -72,13 +568,29 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
   const [multiSelect, setMultiSelect] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkFolder, setBulkFolder] = useState('General');
+  const [showZipExportModal, setShowZipExportModal] = useState(false);
+  const [showBulkTagModal, setShowBulkTagModal] = useState(false);
+  const [taggingDocId, setTaggingDocId] = useState<string | null>(null);
+
+  // Inline quick-rename state
+  const [renamingDocId, setRenamingDocId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
 
   // Vault UI state
   const [pinInput, setPinInput] = useState('');
   const [pinConfirm, setPinConfirm] = useState('');
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [vaultBusy, setVaultBusy] = useState(false);
+
+  const customTags = useMemo<ColorTagDefinition[]>(
+    () => (settings.customTags && settings.customTags.length > 0 ? settings.customTags : DEFAULT_COLOR_TAGS),
+    [settings.customTags]
+  );
 
   const canVault = checkEntitlement(settings.subscriptionTier, 'secure_vault', settings.usage).allowed;
 
@@ -95,43 +607,286 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
     return index;
   }, [documents]);
 
+  // Scope + Folder baseline for accurate live counts inside the Quick-Filter Bar
+  const scopedDocs = useMemo(
+    () => (scope === 'vault' ? [] : filterByScopeAndFolder(documents, scope, selectedFolder)),
+    [documents, scope, selectedFolder]
+  );
+
+  const categoryCounts = useMemo(() => computeCategoryCounts(scopedDocs), [scopedDocs]);
+  const tagCounts = useMemo(() => computeTagCounts(scopedDocs, customTags), [scopedDocs, customTags]);
+  const smartCounts = useMemo(
+    () => computeSmartFilterCounts(scopedDocs, customTags),
+    [scopedDocs, customTags]
+  );
+
   const filteredDocs = useMemo(() => {
     if (scope === 'vault') return [];
-    const matchingIdSet = searchIndex.search(query);
-    return documents
-      .filter((d) => {
-        if (scope === 'trash') return d.trashed;
-        if (d.trashed) return false;
-        if (scope === 'archive') return d.archived;
-        if (d.archived) return false;
-        if (scope === 'favorites' && !d.favorite) return false;
-        if (selectedFolder !== 'All Folders' && d.folder !== selectedFolder) return false;
-        if (matchingIdSet !== null && !matchingIdSet.has(d.id)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        if (sortBy === 'name') return a.title.localeCompare(b.title);
-        if (sortBy === 'size') return b.sizeBytes - a.sizeBytes;
-        if (sortBy === 'type') return a.docType.localeCompare(b.docType);
-        return b.updatedAt - a.updatedAt;
-      });
-  }, [documents, query, scope, searchIndex, selectedFolder, sortBy]);
+    const matchingSearchIds = searchIndex.search(query);
+    return filterDocuments(documents, {
+      scope,
+      selectedFolder,
+      selectedCategories,
+      selectedTagIds,
+      smartFilters: selectedSmartFilters,
+      matchingSearchIds,
+      customTags,
+      sortBy,
+    });
+  }, [
+    documents,
+    query,
+    scope,
+    searchIndex,
+    selectedFolder,
+    selectedCategories,
+    selectedTagIds,
+    selectedSmartFilters,
+    customTags,
+    sortBy,
+  ]);
 
-  const showNotice = (msg: string) => {
+  const hasActiveFilters =
+    selectedCategories.length > 0 ||
+    selectedTagIds.length > 0 ||
+    selectedSmartFilters.length > 0 ||
+    selectedFolder !== 'All Folders' ||
+    query.trim().length > 0;
+
+  const resetAllFilters = useCallback(() => {
+    setSelectedCategories([]);
+    setSelectedTagIds([]);
+    setSelectedSmartFilters([]);
+    setSelectedFolder('All Folders');
+    setQuery('');
+  }, []);
+
+  const showNotice = useCallback((msg: string) => {
     setFeedback(msg);
     window.setTimeout(() => setFeedback((c) => (c === msg ? null : c)), 2800);
-  };
+  }, []);
 
-  const toggleSelection = (id: string) => {
+  const toggleSelection = useCallback((id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
+  }, []);
+
+  const handleSelectOrOpen = useCallback(
+    (docId: string) => {
+      if (multiSelect) {
+        toggleSelection(docId);
+      } else {
+        onOpenDocument(docId);
+      }
+    },
+    [multiSelect, toggleSelection, onOpenDocument]
+  );
+
+  // Tag CRUD helpers
+  const createColorTag = useCallback(
+    (label: string, color: TagColorKey): ColorTagDefinition => {
+      const clean = label.trim().slice(0, 28);
+      const slug = clean
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      const existing = customTags.find(
+        (t) => t.id === slug || t.label.toLowerCase() === clean.toLowerCase()
+      );
+      if (existing) return existing;
+      const created: ColorTagDefinition = {
+        id: slug || `tag-${Date.now()}`,
+        label: clean,
+        color,
+      };
+      onUpdateSettings({ customTags: [...customTags, created] });
+      return created;
+    },
+    [customTags, onUpdateSettings]
+  );
+
+  const handleRecolorTag = useCallback(
+    (tagId: string, color: TagColorKey) => {
+      onUpdateSettings({
+        customTags: customTags.map((t) => (t.id === tagId ? { ...t, color } : t)),
+      });
+    },
+    [customTags, onUpdateSettings]
+  );
+
+  const handleDeleteTag = useCallback(
+    (tagId: string) => {
+      const target = customTags.find((t) => t.id === tagId);
+      onUpdateSettings({
+        customTags: customTags.filter((t) => t.id !== tagId),
+      });
+      setSelectedTagIds((prev) => prev.filter((id) => id !== tagId));
+      // Also strip deleted tag from any documents holding it
+      const affected = documents
+        .filter(
+          (d) =>
+            d.tags.includes(tagId) ||
+            (target && d.tags.some((raw) => raw.toLowerCase() === target.label.toLowerCase()))
+        )
+        .map((d) => d.id);
+      if (affected.length > 0) {
+        onBulkUpdateTags(affected, [], [tagId]);
+      }
+      if (target) showNotice(`Removed tag "${target.label}"`);
+    },
+    [customTags, documents, onBulkUpdateTags, onUpdateSettings, showNotice]
+  );
+
+  const handleToggleTagOnDoc = useCallback(
+    (doc: DocumentRecord, tag: ColorTagDefinition) => {
+      const lowerId = tag.id.toLowerCase();
+      const lowerLabel = tag.label.toLowerCase();
+      const hasIt = doc.tags.some((t) => t.toLowerCase() === lowerId || t.toLowerCase() === lowerLabel);
+      const nextTags = hasIt
+        ? doc.tags.filter((t) => t.toLowerCase() !== lowerId && t.toLowerCase() !== lowerLabel)
+        : [...doc.tags, tag.id];
+      onUpdateDocument({ ...doc, tags: nextTags, updatedAt: Date.now() });
+    },
+    [onUpdateDocument]
+  );
+
+  // Inline quick-rename handlers
+  const handleStartRename = useCallback((doc: DocumentRecord) => {
+    setRenamingDocId(doc.id);
+    setRenameDraft(doc.title);
+  }, []);
+
+  const handleCommitRename = useCallback(
+    (doc: DocumentRecord) => {
+      const clean = renameDraft.trim();
+      setRenamingDocId(null);
+      if (!clean || clean === doc.title) return;
+      onUpdateDocument({ ...doc, title: clean, updatedAt: Date.now() });
+      showNotice(`Renamed to "${clean}"`);
+    },
+    [renameDraft, onUpdateDocument, showNotice]
+  );
+
+  const handleCancelRename = useCallback(() => {
+    setRenamingDocId(null);
+    setRenameDraft('');
+  }, []);
+
+  const handleMoveToVaultClick = useCallback(
+    async (doc: DocumentRecord) => {
+      if (!canVault) {
+        showNotice('Secure Vault requires Nova Scan Pro');
+        return;
+      }
+      const moved = await onMoveToVault(doc.id);
+      if (moved) {
+        showNotice(`Encrypted & moved ${doc.title} to Secure Vault`);
+      } else {
+        setScope('vault');
+        showNotice('Unlock or configure Secure Vault first');
+      }
+    },
+    [canVault, onMoveToVault, showNotice]
+  );
+
+  // Library Keyboard Shortcuts (/, F2, Ctrl/Cmd+A, Esc, Delete)
+  useEffect(() => {
+    if (scope === 'vault') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (showZipExportModal || showBulkTagModal || taggingDocId) {
+        if (e.key === 'Escape') {
+          setShowZipExportModal(false);
+          setShowBulkTagModal(false);
+          setTaggingDocId(null);
+        }
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if (e.key === 'Escape') {
+        if (renamingDocId) {
+          handleCancelRename();
+          return;
+        }
+        if (showNewTagInline) {
+          setShowNewTagInline(false);
+          return;
+        }
+        if (selectedIds.length > 0 || multiSelect) {
+          setSelectedIds([]);
+          setMultiSelect(false);
+        }
+        return;
+      }
+
+      if (isEditable) return;
+
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        if (filteredDocs.length > 0) {
+          e.preventDefault();
+          setMultiSelect(true);
+          setSelectedIds(filteredDocs.map((d) => d.id));
+        }
+        return;
+      }
+
+      if (e.key === 'F2') {
+        const targetDoc =
+          selectedIds.length === 1
+            ? filteredDocs.find((d) => d.id === selectedIds[0])
+            : filteredDocs[0];
+        if (targetDoc) {
+          e.preventDefault();
+          handleStartRename(targetDoc);
+        }
+        return;
+      }
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && multiSelect && selectedIds.length > 0 && scope !== 'trash') {
+        e.preventDefault();
+        onBulkUpdate(selectedIds, { trashed: true, trashedAt: Date.now() });
+        showNotice(`Moved ${selectedIds.length} ${selectedIds.length === 1 ? 'document' : 'documents'} to Trash`);
+        setSelectedIds([]);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    scope,
+    showZipExportModal,
+    showBulkTagModal,
+    taggingDocId,
+    renamingDocId,
+    showNewTagInline,
+    selectedIds,
+    multiSelect,
+    filteredDocs,
+    handleCancelRename,
+    handleStartRename,
+    onBulkUpdate,
+    showNotice,
+  ]);
 
   const handleBulkExportMerged = async () => {
     const chosen = documents.filter((d) => selectedIds.includes(d.id));
     if (chosen.length === 0) return;
     try {
       const pdfBinaries: Uint8Array[] = [];
-      for (const doc of chosen) {
+      for (const rawDoc of chosen) {
+        const doc = await hydrateDocumentPages(rawDoc);
         const bytes = await buildPdfFromDocument(doc, {
           quality: 'balanced',
           pageSize: 'A4',
@@ -158,6 +913,16 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
     setSelectedFolder(clean);
     setNewFolderName('');
     setShowNewFolder(false);
+  };
+
+  const handleInlineNewTagSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newTagLabel.trim();
+    if (!clean) return;
+    const created = createColorTag(clean, newTagColor);
+    setNewTagLabel('');
+    setShowNewTagInline(false);
+    showNotice(`Created color tag "${created.label}"`);
   };
 
   const handleVaultSubmit = async (e: React.FormEvent) => {
@@ -203,9 +968,26 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
     vault: vaultEntries.length,
   };
 
+  // Windowed grid & list rendering for smooth 60fps scrolling at 500+ docs
+  const gridCols = useResponsiveGridColumns();
+  const windowedGrid = useWindowedRows({
+    totalItems: filteredDocs.length,
+    columns: viewMode === 'grid' ? gridCols : 1,
+    rowHeight: viewMode === 'grid' ? 372 : 76,
+    overscanRows: 2,
+    activationThreshold: 24,
+  });
+
+  const visibleDocs = useMemo(
+    () => filteredDocs.slice(windowedGrid.startIndex, windowedGrid.endIndex),
+    [filteredDocs, windowedGrid.startIndex, windowedGrid.endIndex]
+  );
+
+  const taggingDoc = taggingDocId ? documents.find((d) => d.id === taggingDocId) ?? null : null;
+
   return (
-    <div className="space-y-6 pb-24 lg:pb-10">
-      {/* Scope Segmented Navigation */}
+    <div className="space-y-5 pb-24 lg:pb-10">
+      {/* Scope Segmented Navigation + Actions */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-1 p-1 rounded-2xl bg-black/[0.05] dark:bg-white/[0.06] overflow-x-auto max-w-full">
           {(
@@ -236,9 +1018,34 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
         </div>
 
         {scope !== 'vault' && (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
+              data-testid="library-import-btn"
+              onClick={() => importInputRef.current?.click()}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-full border border-black/[0.07] dark:border-white/[0.08] bg-white dark:bg-[#171414] hover:border-[#C83E14]/40 text-xs font-medium text-neutral-800 dark:text-neutral-100 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5 text-[#C83E14] dark:text-[#F49342]" />
+              Import PDF / Images
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="image/*,application/pdf"
+              multiple
+              className="hidden"
+              aria-label="Import PDF files or images into library"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  onImportFiles(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
+
+            <button
+              type="button"
+              data-testid="library-select-toggle"
               onClick={() => {
                 setMultiSelect((m) => !m);
                 setSelectedIds([]);
@@ -252,13 +1059,16 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
               <CheckSquare className="w-3.5 h-3.5" />
               {multiSelect ? `Selected (${selectedIds.length})` : 'Select'}
             </button>
+
             <div className="flex items-center p-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
               <button
                 type="button"
                 onClick={() => setViewMode('grid')}
                 aria-label="Grid view"
                 className={`p-1.5 rounded-md cursor-pointer ${
-                  viewMode === 'grid' ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100' : 'text-slate-400'
+                  viewMode === 'grid'
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                    : 'text-slate-400'
                 }`}
               >
                 <Grid2x2 className="w-4 h-4" />
@@ -268,7 +1078,9 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
                 onClick={() => setViewMode('list')}
                 aria-label="List view"
                 className={`p-1.5 rounded-md cursor-pointer ${
-                  viewMode === 'list' ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100' : 'text-slate-400'
+                  viewMode === 'list'
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                    : 'text-slate-400'
                 }`}
               >
                 <List className="w-4 h-4" />
@@ -279,7 +1091,10 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
       </div>
 
       {feedback && (
-        <div className="px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-medium">
+        <div
+          data-testid="library-feedback-toast"
+          className="px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-[#241E1E] border border-white/10 text-white text-xs font-medium"
+        >
           {feedback}
         </div>
       )}
@@ -313,7 +1128,9 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
             <form onSubmit={handleVaultSubmit} className="max-w-md space-y-4">
               <div className="space-y-1">
                 <label htmlFor="vault-pin" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  {settings.vaultConfigured ? 'Enter Vault Passphrase to Unlock' : 'Create a Vault Passphrase (min 4 characters)'}
+                  {settings.vaultConfigured
+                    ? 'Enter Vault Passphrase to Unlock'
+                    : 'Create a Vault Passphrase (min 4 characters)'}
                 </label>
                 <input
                   id="vault-pin"
@@ -327,7 +1144,10 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
 
               {!settings.vaultConfigured && (
                 <div className="space-y-1">
-                  <label htmlFor="vault-pin-confirm" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label
+                    htmlFor="vault-pin-confirm"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                  >
                     Confirm Passphrase
                   </label>
                   <input
@@ -411,10 +1231,11 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
               <div className="relative flex-1">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
+                  ref={searchInputRef}
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search filenames, folders, tags, or OCR text…"
+                  placeholder="Search filenames, folders, tags, or OCR text… (press /)"
                   aria-label="Search documents"
                   className="w-full h-11 pl-10 pr-4 rounded-2xl border border-black/[0.06] dark:border-white/[0.08] bg-white dark:bg-[#171414] text-sm text-neutral-950 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-[#C83E14]"
                 />
@@ -433,7 +1254,7 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
             </div>
 
             {/* Folders Row */}
-            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+            <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
               {allFolders.map((folder) => (
                 <button
                   key={folder}
@@ -479,6 +1300,207 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
                 </button>
               )}
             </div>
+
+            {/* Quick-Filter Bar: Categories + Custom Color Tags + Smart Filters */}
+            <section
+              data-testid="library-quick-filter-bar"
+              aria-label="Quick filters by category, color tag, and smart criteria"
+              className="rounded-2xl border border-black/[0.06] dark:border-white/[0.08] bg-white dark:bg-[#171414] p-3.5 space-y-2.5"
+            >
+              {/* Categories Row */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mr-1.5">
+                  Category
+                </span>
+                <button
+                  type="button"
+                  data-testid="filter-cat-all"
+                  onClick={() => setSelectedCategories([])}
+                  className={`min-h-[30px] px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    selectedCategories.length === 0
+                      ? 'bg-[#0B0B0D] dark:bg-[#E0531E] text-white'
+                      : 'border border-black/[0.07] dark:border-white/[0.1] text-neutral-600 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-white/[0.05]'
+                  }`}
+                >
+                  All <span className="font-mono tabular-nums opacity-75">({scopedDocs.length})</span>
+                </button>
+                {categoryCounts.map(({ category, count }) => {
+                  const active = selectedCategories.includes(category);
+                  return (
+                    <button
+                      key={category}
+                      type="button"
+                      data-testid={`filter-cat-${category.toLowerCase().replace(/\s+/g, '-')}`}
+                      onClick={() =>
+                        setSelectedCategories((prev) =>
+                          prev.includes(category) ? prev.filter((c) => c !== category) : [...prev, category]
+                        )
+                      }
+                      className={`min-h-[30px] px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'bg-[#C83E14] text-white'
+                          : 'border border-black/[0.07] dark:border-white/[0.1] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      {category}{' '}
+                      <span className="font-mono tabular-nums opacity-75">({count})</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Custom Color Tags Row */}
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-black/[0.04] dark:border-white/[0.06]">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mr-1.5">
+                  Color Tags
+                </span>
+                {customTags.map((tag) => {
+                  const active = selectedTagIds.includes(tag.id);
+                  const swatch = TAG_COLOR_PALETTE[tag.color] ?? TAG_COLOR_PALETTE.slate;
+                  const count = tagCounts[tag.id] ?? 0;
+                  return (
+                    <button
+                      key={tag.id}
+                      type="button"
+                      data-testid={`filter-tag-${tag.id}`}
+                      onClick={() =>
+                        setSelectedTagIds((prev) =>
+                          prev.includes(tag.id) ? prev.filter((id) => id !== tag.id) : [...prev, tag.id]
+                        )
+                      }
+                      className={`min-h-[30px] px-2.5 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer border ${
+                        active
+                          ? 'border-[#C83E14] bg-[#C83E14]/10 dark:bg-[#E0531E]/20 text-[#9C250B] dark:text-[#F49342]'
+                          : 'border-black/[0.07] dark:border-white/[0.1] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: swatch.dotHex }}
+                      />
+                      <span>{tag.label}</span>
+                      <span className="font-mono tabular-nums opacity-65">({count})</span>
+                    </button>
+                  );
+                })}
+
+                {showNewTagInline ? (
+                  <form
+                    onSubmit={handleInlineNewTagSubmit}
+                    className="inline-flex flex-wrap items-center gap-1.5 pl-1"
+                  >
+                    <input
+                      type="text"
+                      autoFocus
+                      data-testid="quick-new-tag-input"
+                      value={newTagLabel}
+                      onChange={(e) => setNewTagLabel(e.target.value)}
+                      placeholder="Tag label"
+                      maxLength={28}
+                      aria-label="New color tag label"
+                      className="h-8 px-2.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-[#100E0E] text-xs w-28"
+                    />
+                    <div className="inline-flex items-center gap-1">
+                      {COLOR_KEYS.map((ck) => (
+                        <button
+                          key={ck}
+                          type="button"
+                          onClick={() => setNewTagColor(ck)}
+                          aria-label={`Color ${TAG_COLOR_PALETTE[ck].label}`}
+                          className={`w-4 h-4 rounded-full cursor-pointer ${
+                            newTagColor === ck
+                              ? 'ring-2 ring-offset-1 ring-neutral-900 dark:ring-white dark:ring-offset-[#171414]'
+                              : 'opacity-75 hover:opacity-100'
+                          }`}
+                          style={{ backgroundColor: TAG_COLOR_PALETTE[ck].dotHex }}
+                        />
+                      ))}
+                    </div>
+                    <button
+                      type="submit"
+                      data-testid="quick-new-tag-save"
+                      disabled={!newTagLabel.trim()}
+                      className="h-8 px-2.5 rounded-lg bg-[#0B0B0D] dark:bg-[#E0531E] disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowNewTagInline(false)}
+                      aria-label="Cancel new tag"
+                      className="h-8 w-7 rounded-lg text-neutral-400 hover:text-neutral-800 dark:hover:text-white flex items-center justify-center cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="quick-new-tag-btn"
+                    onClick={() => setShowNewTagInline(true)}
+                    className="min-h-[30px] px-2.5 py-1 rounded-lg border border-dashed border-neutral-300 dark:border-neutral-700 text-xs font-medium text-neutral-500 hover:text-neutral-950 dark:hover:text-white inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    New Tag
+                  </button>
+                )}
+              </div>
+
+              {/* Smart Filters + Reset Row */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-black/[0.04] dark:border-white/[0.06]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mr-1.5">
+                    Smart
+                  </span>
+                  {SMART_FILTER_OPTIONS.map((sf) => {
+                    const active = selectedSmartFilters.includes(sf.id);
+                    const count = smartCounts[sf.id] ?? 0;
+                    return (
+                      <button
+                        key={sf.id}
+                        type="button"
+                        data-testid={`filter-smart-${sf.id}`}
+                        onClick={() =>
+                          setSelectedSmartFilters((prev) =>
+                            prev.includes(sf.id) ? prev.filter((id) => id !== sf.id) : [...prev, sf.id]
+                          )
+                        }
+                        className={`min-h-[30px] px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer border ${
+                          active
+                            ? 'border-[#0B0B0D] dark:border-[#E0531E] bg-[#0B0B0D] dark:bg-[#E0531E] text-white'
+                            : 'border-black/[0.07] dark:border-white/[0.1] text-neutral-600 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        {sf.label}{' '}
+                        <span className="font-mono tabular-nums opacity-70">({count})</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-3 text-[11px] text-neutral-500 dark:text-neutral-400">
+                  {hasActiveFilters ? (
+                    <>
+                      <span className="font-mono tabular-nums">
+                        Showing {filteredDocs.length} of {scopedDocs.length}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="reset-library-filters-btn"
+                        onClick={resetAllFilters}
+                        className="font-semibold text-[#C83E14] dark:text-[#F49342] hover:underline cursor-pointer"
+                      >
+                        Reset filters
+                      </button>
+                    </>
+                  ) : (
+                    <span className="hidden md:inline text-neutral-400 dark:text-neutral-500">
+                      Shortcuts: / Search · F2 Rename · Ctrl+A Select · Esc Clear
+                    </span>
+                  )}
+                </div>
+              </div>
+            </section>
           </div>
 
           {/* Bulk Operations Bar */}
@@ -490,11 +1512,28 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
+                  data-testid="bulk-manage-tags-btn"
+                  onClick={() => setShowBulkTagModal(true)}
+                  className="px-3.5 py-1.5 rounded-full bg-white dark:bg-[#1E1A1A] border border-black/[0.12] dark:border-white/[0.15] text-neutral-800 dark:text-neutral-100 hover:border-[#C83E14] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Tag className="w-3.5 h-3.5 text-[#C83E14] dark:text-[#F49342]" />
+                  Manage Tags
+                </button>
+                <button
+                  type="button"
                   onClick={() => void handleBulkExportMerged()}
                   className="px-3.5 py-1.5 rounded-full bg-[#0B0B0D] dark:bg-[#E0531E] text-white font-medium inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Layers className="w-3.5 h-3.5" />
-                  Merge & Export PDF
+                  Merge &amp; Export PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowZipExportModal(true)}
+                  className="px-3.5 py-1.5 rounded-full bg-white dark:bg-[#1E1A1A] border border-[#C83E14]/40 text-[#9C250B] dark:text-[#F49342] hover:bg-[#C83E14]/10 font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileArchive className="w-3.5 h-3.5" />
+                  Export Encrypted ZIP
                 </button>
                 <div className="inline-flex items-center gap-1">
                   <select
@@ -547,237 +1586,146 @@ export const DocumentsLibraryView: React.FC<DocumentsLibraryViewProps> = ({
             </div>
           )}
 
-          {/* Documents Grid or List */}
+          {/* Documents Grid or List (Windowed for 500+ docs, native for small libraries) */}
           {filteredDocs.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-12 text-center space-y-2">
+            <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#171414] p-12 text-center space-y-2.5">
               <FileText className="w-8 h-8 mx-auto text-slate-400" />
               <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 No matching documents
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {query
-                  ? `No filenames or OCR content matched "${query}".`
+                {hasActiveFilters
+                  ? 'No documents match your active category, tag, smart filter, or search criteria.'
                   : scope === 'trash'
                   ? 'Trash is empty.'
-                  : 'Scan or import a document to populate this view.'}
+                  : 'Scan or import a PDF or image to populate this view.'}
               </p>
-            </div>
-          ) : viewMode === 'grid' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {filteredDocs.map((doc) => {
-                const isSelected = selectedIds.includes(doc.id);
-                const cover = doc.pages[0]?.processedDataUrl || doc.pages[0]?.originalDataUrl;
-                return (
-                  <div
-                    key={doc.id}
-                    className={`rounded-3xl border overflow-hidden bg-white dark:bg-[#171414] transition-colors flex flex-col ${
-                      isSelected
-                        ? 'border-[#C83E14] ring-1 ring-[#C83E14]'
-                        : 'border-black/[0.05] dark:border-white/[0.08] hover:border-black/15 dark:hover:border-white/20'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => (multiSelect ? toggleSelection(doc.id) : onOpenDocument(doc.id))}
-                      aria-label={multiSelect ? `Select ${doc.title}` : `Open ${doc.title}`}
-                      className="relative aspect-[16/10] bg-[#EFEFF2] dark:bg-black/40 border-b border-black/[0.04] dark:border-white/[0.06] overflow-hidden cursor-pointer"
-                    >
-                      {cover && (
-                        <img src={cover} alt={doc.title} className="w-full h-full object-cover object-top" />
-                      )}
-                      {multiSelect && (
-                        <span
-                          className={`absolute top-2.5 left-2.5 w-5 h-5 rounded-md border flex items-center justify-center text-xs ${
-                            isSelected
-                              ? 'bg-[#C83E14] border-[#C83E14] text-white'
-                              : 'bg-white/90 border-neutral-400'
-                          }`}
-                        >
-                          {isSelected ? '✓' : ''}
-                        </span>
-                      )}
-                    </button>
-
-                    <div className="p-4 flex-1 flex flex-col justify-between gap-3">
-                      <button
-                        type="button"
-                        onClick={() => (multiSelect ? toggleSelection(doc.id) : onOpenDocument(doc.id))}
-                        className="text-left min-w-0 cursor-pointer"
-                      >
-                        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {doc.title}
-                        </h3>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-slate-500 dark:text-slate-400">
-                          <span>{doc.docType}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{doc.folder}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">{doc.pages.length}p</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                            {doc.intelligence.ocrConfidence ?? 98}% OCR
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">{formatBytes(doc.sizeBytes)}</span>
-                        </div>
-                        {doc.pages[0]?.ocrText && (
-                          <p className="mt-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
-                            {doc.pages[0].ocrText.split('\n').slice(0, 2).join(' · ')}
-                          </p>
-                        )}
-                      </button>
-
-                      {/* Clean Action Row */}
-                      <div className="flex items-center justify-between border-t border-slate-100 dark:border-slate-800 pt-2.5 -mb-1">
-                        {scope === 'trash' ? (
-                          <div className="flex items-center gap-2 w-full">
-                            <button
-                              type="button"
-                              onClick={() => onUpdateDocument({ ...doc, trashed: false })}
-                              className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-200 inline-flex items-center justify-center gap-1 cursor-pointer"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                              Restore
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onDeletePermanently(doc.id)}
-                              className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg bg-red-50 dark:bg-red-950/60 text-xs font-medium text-red-700 dark:text-red-300 cursor-pointer"
-                            >
-                              Delete Forever
-                            </button>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="flex items-center gap-0.5">
-                              <button
-                                type="button"
-                                onClick={() => onUpdateDocument({ ...doc, favorite: !doc.favorite })}
-                                aria-label={`Toggle favorite for ${doc.title}`}
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-amber-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                              >
-                                <Star className={`w-4 h-4 ${doc.favorite ? 'fill-amber-400 text-amber-500' : ''}`} />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onDuplicateDocument(doc.id)}
-                                aria-label={`Duplicate ${doc.title}`}
-                                title="Duplicate"
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                              >
-                                <Copy className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  if (!canVault) {
-                                    showNotice('Secure Vault requires Nova Scan Pro');
-                                    return;
-                                  }
-                                  const moved = await onMoveToVault(doc.id);
-                                  if (moved) {
-                                    showNotice(`Encrypted & moved ${doc.title} to Secure Vault`);
-                                  } else {
-                                    setScope('vault');
-                                    showNotice('Unlock or configure Secure Vault first');
-                                  }
-                                }}
-                                aria-label={`Encrypt ${doc.title} into Secure Vault`}
-                                title="Move to Encrypted Vault"
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                              >
-                                <Lock className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onUpdateDocument({ ...doc, archived: !doc.archived })}
-                                aria-label={doc.archived ? `Unarchive ${doc.title}` : `Archive ${doc.title}`}
-                                title={doc.archived ? 'Unarchive' : 'Archive'}
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                              >
-                                <Archive className="w-4 h-4" />
-                              </button>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => onUpdateDocument({ ...doc, trashed: true, trashedAt: Date.now() })}
-                              aria-label={`Move ${doc.title} to trash`}
-                              title="Move to Trash"
-                              className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="mt-1 px-4 py-1.5 rounded-full bg-[#0B0B0D] dark:bg-[#E0531E] text-white text-xs font-semibold cursor-pointer"
+                >
+                  Reset filters
+                </button>
+              )}
             </div>
           ) : (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
-              {filteredDocs.map((doc) => {
-                const isSelected = selectedIds.includes(doc.id);
-                return (
-                  <div
-                    key={doc.id}
-                    className="px-4 py-3 flex items-center justify-between gap-4 hover:bg-slate-50 dark:hover:bg-slate-800/50"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => (multiSelect ? toggleSelection(doc.id) : onOpenDocument(doc.id))}
-                      className="min-w-0 flex-1 flex items-center gap-3 text-left cursor-pointer"
-                    >
-                      {multiSelect && (
-                        <span
-                          className={`w-4 h-4 rounded border flex items-center justify-center text-[10px] shrink-0 ${
-                            isSelected ? 'bg-blue-600 border-blue-600 text-white' : 'border-slate-400'
-                          }`}
-                        >
-                          {isSelected ? '✓' : ''}
-                        </span>
-                      )}
-                      <img
-                        src={doc.pages[0]?.processedDataUrl}
-                        alt={doc.title}
-                        className="w-9 h-12 rounded object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {doc.title}
-                        </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400">
-                          {doc.docType} · {doc.folder} ·{' '}
-                          <span className="font-mono tabular-nums">{doc.pages.length} pages</span> ·{' '}
-                          <span className="font-mono tabular-nums">{formatBytes(doc.sizeBytes)}</span>
-                        </div>
-                      </div>
-                    </button>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onUpdateDocument({ ...doc, favorite: !doc.favorite })}
-                        aria-label={`Star ${doc.title}`}
-                        className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-md text-slate-400 hover:text-amber-500 cursor-pointer"
-                      >
-                        <Star className={`w-4 h-4 ${doc.favorite ? 'fill-amber-400 text-amber-500' : ''}`} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onUpdateDocument({ ...doc, trashed: true, trashedAt: Date.now() })}
-                        aria-label={`Trash ${doc.title}`}
-                        className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-md text-slate-400 hover:text-red-600 cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
+            <div ref={windowedGrid.containerRef}>
+              {windowedGrid.topSpacerPx > 0 && (
+                <div style={{ height: `${windowedGrid.topSpacerPx}px` }} aria-hidden="true" />
+              )}
+
+              {viewMode === 'grid' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {visibleDocs.map((doc) => (
+                    <DocumentGridCard
+                      key={doc.id}
+                      doc={doc}
+                      scope={scope}
+                      multiSelect={multiSelect}
+                      isSelected={selectedIds.includes(doc.id)}
+                      isRenaming={renamingDocId === doc.id}
+                      renameDraft={renameDraft}
+                      colorTags={getDocColorTags(doc, customTags)}
+                      canVault={canVault}
+                      onSelectOrOpen={handleSelectOrOpen}
+                      onStartRename={handleStartRename}
+                      onChangeRenameDraft={setRenameDraft}
+                      onCommitRename={handleCommitRename}
+                      onCancelRename={handleCancelRename}
+                      onOpenTagManager={setTaggingDocId}
+                      onUpdateDocument={onUpdateDocument}
+                      onDuplicateDocument={onDuplicateDocument}
+                      onDeletePermanently={onDeletePermanently}
+                      onMoveToVaultClick={(d) => void handleMoveToVaultClick(d)}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-2xl border border-black/[0.06] dark:border-white/[0.08] bg-white dark:bg-[#171414] overflow-hidden divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                  {visibleDocs.map((doc) => (
+                    <DocumentListRow
+                      key={doc.id}
+                      doc={doc}
+                      scope={scope}
+                      multiSelect={multiSelect}
+                      isSelected={selectedIds.includes(doc.id)}
+                      isRenaming={renamingDocId === doc.id}
+                      renameDraft={renameDraft}
+                      colorTags={getDocColorTags(doc, customTags)}
+                      canVault={canVault}
+                      onSelectOrOpen={handleSelectOrOpen}
+                      onStartRename={handleStartRename}
+                      onChangeRenameDraft={setRenameDraft}
+                      onCommitRename={handleCommitRename}
+                      onCancelRename={handleCancelRename}
+                      onOpenTagManager={setTaggingDocId}
+                      onUpdateDocument={onUpdateDocument}
+                      onDuplicateDocument={onDuplicateDocument}
+                      onDeletePermanently={onDeletePermanently}
+                      onMoveToVaultClick={(d) => void handleMoveToVaultClick(d)}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {windowedGrid.bottomSpacerPx > 0 && (
+                <div style={{ height: `${windowedGrid.bottomSpacerPx}px` }} aria-hidden="true" />
+              )}
             </div>
           )}
         </>
+      )}
+
+      {/* Inline Card Tag Popover Modal */}
+      {taggingDoc && (
+        <DocumentTagPopover
+          doc={taggingDoc}
+          customTags={customTags}
+          onToggleTag={(tag) => handleToggleTagOnDoc(taggingDoc, tag)}
+          onCreateTag={(label, color, assignToDoc) => {
+            const created = createColorTag(label, color);
+            if (assignToDoc) {
+              handleToggleTagOnDoc(taggingDoc, created);
+            }
+          }}
+          onRecolorTag={handleRecolorTag}
+          onDeleteTag={handleDeleteTag}
+          onClose={() => setTaggingDocId(null)}
+        />
+      )}
+
+      {/* Bulk Color Tag Manager Modal */}
+      {showBulkTagModal && selectedIds.length > 0 && (
+        <BulkTagManagerModal
+          selectedDocuments={documents.filter((d) => selectedIds.includes(d.id))}
+          customTags={customTags}
+          onCreateTag={(label, color) => createColorTag(label, color)}
+          onApplyBulkTags={(addTagIds, removeTagIds) => {
+            onBulkUpdateTags(selectedIds, addTagIds, removeTagIds);
+            setShowBulkTagModal(false);
+            showNotice(`Updated tags on ${selectedIds.length} ${selectedIds.length === 1 ? 'document' : 'documents'}`);
+          }}
+          onClose={() => setShowBulkTagModal(false)}
+        />
+      )}
+
+      {/* Bulk Encrypted ZIP Modal */}
+      {showZipExportModal && selectedIds.length > 0 && (
+        <BulkEncryptedZipModal
+          documents={documents.filter((d) => selectedIds.includes(d.id))}
+          onClose={() => setShowZipExportModal(false)}
+          onExportComplete={({ filename, fileCount, byteLength, encryptionMode }) => {
+            setShowZipExportModal(false);
+            setSelectedIds([]);
+            setMultiSelect(false);
+            const algo = encryptionMode === 'aes256' ? 'AES-256' : 'ZipCrypto';
+            showNotice(
+              `Downloaded ${filename} (${fileCount} ${fileCount === 1 ? 'PDF' : 'PDFs'}, ${formatBytes(byteLength)}, ${algo} encrypted)`
+            );
+          }}
+        />
       )}
     </div>
   );

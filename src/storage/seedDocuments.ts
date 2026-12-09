@@ -671,7 +671,7 @@ Key Takeaways:
       'doc-invoice-2026-089',
       'Invoice_2026_089.pdf',
       'Finance',
-      ['invoice', 'Q4', 'client'],
+      ['tax-deductible', 'urgent', 'invoice', 'Q4'],
       true,
       3,
       [
@@ -735,7 +735,7 @@ Key Takeaways:
       'doc-receipt-dec-2026',
       'Receipt_December_2026.pdf',
       'Expenses',
-      ['receipt', 'supplies', 'reimbursable'],
+      ['reimbursable', 'tax-deductible', 'receipt', 'supplies'],
       false,
       14,
       [
@@ -773,7 +773,7 @@ Key Takeaways:
       'doc-contract-v1',
       'Contract_Northbridge_v1.pdf',
       'Legal',
-      ['contract', 'v1', 'draft'],
+      ['needs-review', 'contract', 'v1', 'draft'],
       false,
       48,
       [
@@ -809,7 +809,7 @@ Key Takeaways:
       'doc-contract-v2',
       'Contract_Northbridge_v2.pdf',
       'Legal',
-      ['contract', 'v2', 'final'],
+      ['signed', 'contract', 'v2', 'final'],
       true,
       6,
       [

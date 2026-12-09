@@ -1,15 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   Check,
   Flashlight,
   FlipHorizontal,
+  Focus,
   ImagePlus,
+  Layers,
   Lock,
   RefreshCw,
   RotateCcw,
   ScanLine,
+  ShieldCheck,
   Sparkles,
+  Sun,
   Timer,
   Trash2,
   Unlock,
@@ -28,12 +33,14 @@ import {
   assessCaptureQuality,
   buildCurvedQuadSvgPath,
   computeQuadStability,
-  detectDocumentQuadFromGrayscale,
+  detectDocumentQuadFromRgba,
   FULL_FRAME_QUAD,
   getDefaultEdgeCurves,
   hasCurvedEdges,
+  IDENTITY_QUAD,
 } from '../vision/perspective';
 import { imageDataToGrayscale, processPageNonDestructive } from '../vision/imageProcessor';
+import { capImageDataUrlToArchivalDpi } from '../storage/documentDb';
 import { composeTwoSideIdSheet, splitBookSpreadImage } from '../vision/idAndBookLayout';
 import { detectBarcodesInElement, parseQrPayload, type ParsedQrPayload } from '../vision/qrScanner';
 import { QuadSmoother } from '../vision/quadSmoother';
@@ -47,6 +54,22 @@ import {
   renderDeskCameraSampleCanvas,
   type DeskStudioSampleVariant,
 } from '../storage/seedDocuments';
+import {
+  computeLiveOpticalMeter,
+  detectAutoOrientation,
+  type LiveOpticalMeterMetrics,
+} from '../vision/opticalRecovery';
+import {
+  detectMultipleReceiptsFromRgba,
+  detectReceiptsInDataUrl,
+  extractSplitReceiptPages,
+  renderMultiReceiptTableDemoDataUrl,
+  type DetectedReceiptRegion,
+} from '../vision/multiReceiptSplit';
+import {
+  renderLongReceiptDemoFrames,
+  stitchReceiptDataUrls,
+} from '../vision/receiptStitcher';
 import { MagnifierLoupe } from './MagnifierLoupe';
 
 interface CameraScannerModalProps {
@@ -58,7 +81,18 @@ interface CameraScannerModalProps {
   onCompleteCapture: (pages: ScanPage[], mode: string) => void;
 }
 
-const SCAN_MODES = ['Document', 'ID Card', 'Book Split', 'QR Code', 'Receipt', 'Form', 'Whiteboard', 'Business Card'] as const;
+const SCAN_MODES = [
+  'Document',
+  'Receipt',
+  'Multi-Receipt',
+  'Long Receipt',
+  'Whiteboard',
+  'ID Card',
+  'Book Split',
+  'QR Code',
+  'Form',
+  'Business Card',
+] as const;
 const CORNER_LABELS = ['TL Corner', 'TR Corner', 'BR Corner', 'BL Corner'] as const;
 const EDGE_LABELS = ['Top Curve', 'Right Curve', 'Bottom Curve', 'Left Curve'] as const;
 
@@ -113,6 +147,21 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     verdict: 'ready',
     message: 'Document boundaries detected',
   });
+  const [opticalMeter, setOpticalMeter] = useState<LiveOpticalMeterMetrics>({
+    focusScore: 84,
+    focusLabel: 'Razor Sharp',
+    exposureScore: 92,
+    exposureEv: 0.1,
+    exposureLabel: 'Balanced',
+    glareRatio: 0.01,
+    clippedHighlightRatio: 0.01,
+    crushedShadowRatio: 0.01,
+    overallReady: true,
+    warningMessage: null,
+  });
+  const [detectedMultiReceipts, setDetectedMultiReceipts] = useState<DetectedReceiptRegion[]>([]);
+  const [longReceiptDemoFrames, setLongReceiptDemoFrames] = useState<string[]>([]);
+  const [longReceiptStep, setLongReceiptStep] = useState(0);
 
   const [capturedPages, setCapturedPages] = useState<ScanPage[]>([]);
   const [isProcessingShot, setIsProcessingShot] = useState(false);
@@ -120,11 +169,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [pendingIdFront, setPendingIdFront] = useState<string | null>(null);
   const [qrResult, setQrResult] = useState<ParsedQrPayload | null>(null);
   const [qrInputDraft, setQrInputDraft] = useState<string>('https://novascan.app/docs');
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [blurGuardEnabled, setBlurGuardEnabled] = useState<boolean>(true);
+  const [pendingSoftShot, setPendingSoftShot] = useState<{ focusScore: number } | null>(null);
+  const [tapFocusPoint, setTapFocusPoint] = useState<{ xPct: number; yPct: number } | null>(null);
 
   const prevQuadRef = useRef<QuadPoints | null>(null);
   const quadSmootherRef = useRef<QuadSmoother>(new QuadSmoother(0.34, 0.16));
   const curveSmootherRef = useRef<QuadSmoother>(new QuadSmoother(0.34, 0.16));
   const draftHydratedRef = useRef(false);
+  const tapFocusTimerRef = useRef<number | null>(null);
 
   // Crash-safe batch draft recovery on mount
   useEffect(() => {
@@ -166,19 +221,32 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     );
   }, [capturedPages]);
 
-  // Render Studio desk sample when in Studio mode
+  // Render Studio desk sample when in Studio mode (adapts to Multi-Receipt & Long Receipt modes)
   useEffect(() => {
-    const sample = renderDeskCameraSampleCanvas(studioSample);
+    let sample = '';
+    if (scanMode === 'Multi-Receipt') {
+      sample = renderMultiReceiptTableDemoDataUrl();
+    } else if (scanMode === 'Long Receipt') {
+      const frames =
+        longReceiptDemoFrames.length > 0 ? longReceiptDemoFrames : renderLongReceiptDemoFrames();
+      if (longReceiptDemoFrames.length === 0) {
+        setLongReceiptDemoFrames(frames);
+      }
+      sample = frames[longReceiptStep % frames.length] ?? renderDeskCameraSampleCanvas('receipt');
+    } else {
+      sample = renderDeskCameraSampleCanvas(studioSample);
+    }
+
     setStudioDataUrl(sample);
     quadSmootherRef.current.reset();
     curveSmootherRef.current.reset();
     setIsManualQuadLocked(false);
 
-    // Run real Sobel edge + curved mid-edge contour detection on the studio sample image
+    // Run real Sobel edge + curved mid-edge contour detection + Live Focus & Exposure meter
     const img = new Image();
     img.onload = () => {
       const c = document.createElement('canvas');
-      const w = 180;
+      const w = 220;
       const h = Math.round((img.height / img.width) * w);
       c.width = w;
       c.height = h;
@@ -187,17 +255,26 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       ctx.drawImage(img, 0, 0, w, h);
       const id = ctx.getImageData(0, 0, w, h);
       const gray = imageDataToGrayscale(id.data, w, h);
-      const det = detectDocumentQuadFromGrayscale(gray, w, h);
+      const det = detectDocumentQuadFromRgba(id.data, w, h);
       const smoothed = quadSmootherRef.current.update(det.quad);
       const smoothedCurves = curveSmootherRef.current.update(det.edgeCurves);
       const qual = assessCaptureQuality(gray, w, h);
+      const meter = computeLiveOpticalMeter(id.data, w, h, smoothed);
       setDetectedQuad(smoothed);
       setDetectedEdgeCurves(smoothedCurves);
       setQuadConfidence(det.confidence);
       setQuality(qual);
+      setOpticalMeter(meter);
+      if (scanMode === 'Multi-Receipt') {
+        setDetectedMultiReceipts(detectMultipleReceiptsFromRgba(id.data, w, h));
+      } else {
+        setDetectedMultiReceipts([]);
+      }
+      c.width = 0;
+      c.height = 0;
     };
     img.src = sample;
-  }, [studioSample]);
+  }, [longReceiptDemoFrames, longReceiptStep, scanMode, studioSample]);
 
   // Pointer drag handler for pre-capture 8-handle manual edge & curve correction
   useEffect(() => {
@@ -266,38 +343,140 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }
   }, []);
 
-  const startCamera = useCallback(async () => {
-    stopCamera();
-    setCameraError(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Live camera API unavailable in this browser. Using Desk Sample Studio.');
-      setSourceMode('studio');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode,
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
+  const startCamera = useCallback(
+    async (silentFallback = false, preferredDeviceId?: string) => {
+      stopCamera();
+      setCameraError(null);
+      if (!navigator.mediaDevices?.getUserMedia) {
+        if (!silentFallback) {
+          setCameraError('Live camera API unavailable in this browser. Using Desk Sample Studio.');
+        }
+        setSourceMode('studio');
+        return;
       }
-      setSourceMode('camera');
-    } catch {
-      setCameraError('Camera permission declined or no webcam found. Switched to Desk Sample Studio.');
-      setSourceMode('studio');
-    }
-  }, [facingMode, stopCamera]);
+      const targetDeviceId = preferredDeviceId ?? (selectedDeviceId || undefined);
+      const baseVideoConstraints: MediaTrackConstraints = targetDeviceId
+        ? {
+            deviceId: { exact: targetDeviceId },
+            width: { ideal: 2560 },
+            height: { ideal: 1920 },
+          }
+        : {
+            facingMode,
+            width: { ideal: 2560 },
+            height: { ideal: 1920 },
+          };
+      try {
+        let stream: MediaStream;
+        try {
+          // Prefer high-resolution sensor stream + continuous hardware autofocus on phones
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              ...baseVideoConstraints,
+              advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+            },
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: targetDeviceId
+              ? { deviceId: { exact: targetDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+              : { facingMode, width: { ideal: 1920 }, height: { ideal: 1080 } },
+            audio: false,
+          });
+        }
+        streamRef.current = stream;
+        const activeDeviceId = stream.getVideoTracks()[0]?.getSettings?.().deviceId;
+        if (activeDeviceId) {
+          setSelectedDeviceId(activeDeviceId);
+        }
+        if (navigator.mediaDevices?.enumerateDevices) {
+          try {
+            const all = await navigator.mediaDevices.enumerateDevices();
+            const cams = all.filter((d) => d.kind === 'videoinput');
+            setVideoDevices(cams);
+          } catch {
+            // Device enumeration optional
+          }
+        }
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+        }
+        setSourceMode('camera');
+      } catch {
+        if (!silentFallback) {
+          setCameraError('Camera permission declined or no webcam found. Switched to Desk Sample Studio.');
+        }
+        setSourceMode('studio');
+      }
+    },
+    [facingMode, selectedDeviceId, stopCamera]
+  );
 
+  // Clean up tap-to-focus timer on unmount
   useEffect(() => {
-    return () => stopCamera();
-  }, [stopCamera]);
+    return () => {
+      if (tapFocusTimerRef.current !== null) {
+        window.clearTimeout(tapFocusTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Hardware Tap-to-Focus inside live camera viewfinder
+  const handleViewfinderTapFocus = async (e: React.MouseEvent<HTMLDivElement>) => {
+    if (sourceMode !== 'camera' || activeDragHandle) return;
+    if ((e.target as HTMLElement).closest('button, input, select')) return;
+    if (!viewfinderRef.current) return;
+    const rect = viewfinderRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.max(0.05, Math.min(0.95, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0.05, Math.min(0.95, (e.clientY - rect.top) / rect.height));
+    setTapFocusPoint({ xPct: nx * 100, yPct: ny * 100 });
+    if (tapFocusTimerRef.current !== null) {
+      window.clearTimeout(tapFocusTimerRef.current);
+    }
+    tapFocusTimerRef.current = window.setTimeout(() => {
+      setTapFocusPoint(null);
+    }, 1200);
+
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (track) {
+      try {
+        await track.applyConstraints({
+          advanced: [
+            {
+              focusMode: 'single-shot',
+              pointsOfInterest: [{ x: nx, y: ny }],
+            } as unknown as MediaTrackConstraintSet,
+          ],
+        });
+      } catch {
+        // Fallback smoothly when browser doesn't expose pointsOfInterest
+      }
+    }
+  };
+
+  // Auto-open live camera on touch/mobile devices when real camera hardware is detected
+  useEffect(() => {
+    let active = true;
+    const isLikelyMobile =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(pointer: coarse)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent));
+    if (isLikelyMobile && navigator.mediaDevices?.enumerateDevices) {
+      void navigator.mediaDevices.enumerateDevices().then((devices) => {
+        if (!active) return;
+        const hasCamera = devices.some((d) => d.kind === 'videoinput');
+        if (hasCamera) {
+          void startCamera(true);
+        }
+      });
+    }
+    return () => {
+      active = false;
+      stopCamera();
+    };
+  }, [startCamera, stopCamera]);
 
   // Apply flash/torch constraint when live camera is active
   const toggleFlash = async () => {
@@ -327,22 +506,51 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     try {
       let fullResDataUrl = studioDataUrl;
       if (sourceMode === 'camera' && videoRef.current && videoRef.current.videoWidth > 0) {
-        const v = videoRef.current;
-        const c = document.createElement('canvas');
-        c.width = v.videoWidth;
-        c.height = v.videoHeight;
-        const ctx = c.getContext('2d');
-        if (ctx) {
-          if (zoom > 1) {
-            const zw = v.videoWidth / zoom;
-            const zh = v.videoHeight / zoom;
-            const zx = (v.videoWidth - zw) / 2;
-            const zy = (v.videoHeight - zh) / 2;
-            ctx.drawImage(v, zx, zy, zw, zh, 0, 0, c.width, c.height);
-          } else {
-            ctx.drawImage(v, 0, 0, c.width, c.height);
+        // Prefer full-sensor hardware ImageCapture.takePhoto() when zoom == 1 for sharp 8-12MP stills
+        const track = streamRef.current?.getVideoTracks()[0];
+        const ImageCaptureCtor = (
+          window as unknown as { ImageCapture?: new (t: MediaStreamTrack) => { takePhoto: () => Promise<Blob> } }
+        ).ImageCapture;
+        let capturedViaPhotoApi = false;
+
+        if (track && ImageCaptureCtor && zoom <= 1.01) {
+          try {
+            const ic = new ImageCaptureCtor(track);
+            const photoBlob = await ic.takePhoto();
+            const rawUrl = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result || ''));
+              reader.onerror = reject;
+              reader.readAsDataURL(photoBlob);
+            });
+            const capped = await capImageDataUrlToArchivalDpi(rawUrl);
+            fullResDataUrl = capped.dataUrl;
+            capturedViaPhotoApi = true;
+          } catch {
+            // Fall back cleanly to video-frame capture
           }
-          fullResDataUrl = c.toDataURL('image/jpeg', 0.94);
+        }
+
+        if (!capturedViaPhotoApi) {
+          const v = videoRef.current;
+          const c = document.createElement('canvas');
+          c.width = v.videoWidth;
+          c.height = v.videoHeight;
+          const ctx = c.getContext('2d');
+          if (ctx) {
+            if (zoom > 1) {
+              const zw = v.videoWidth / zoom;
+              const zh = v.videoHeight / zoom;
+              const zx = (v.videoWidth - zw) / 2;
+              const zy = (v.videoHeight - zh) / 2;
+              ctx.drawImage(v, zx, zy, zw, zh, 0, 0, c.width, c.height);
+            } else {
+              ctx.drawImage(v, 0, 0, c.width, c.height);
+            }
+            fullResDataUrl = c.toDataURL('image/jpeg', 0.94);
+            c.width = 0;
+            c.height = 0;
+          }
         }
       }
 
@@ -363,10 +571,32 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
       const filterToApply: FilterPreset =
         scanMode === 'Whiteboard'
-          ? 'clean_background'
+          ? 'whiteboard'
+          : scanMode === 'Receipt' || scanMode === 'Multi-Receipt' || scanMode === 'Long Receipt'
+          ? 'thermal_receipt'
           : scanMode === 'Business Card' || scanMode === 'ID Card'
           ? 'color'
           : defaultFilter;
+
+      // Multi-Receipt Auto-Split Mode: detect 2-8 receipts in one shot and extract each into its own page
+      if (scanMode === 'Multi-Receipt') {
+        const regions = await detectReceiptsInDataUrl(fullResDataUrl);
+        if (regions.length > 0) {
+          const splitPages = await extractSplitReceiptPages(fullResDataUrl, regions, filterToApply);
+          const nowTs = Date.now();
+          const newReceiptPages: ScanPage[] = splitPages
+            .slice(0, Math.max(1, batchPageLimit - capturedPages.length))
+            .map((sp, idx) => ({
+              ...sp,
+              id: `page-${nowTs}-mr-${idx}`,
+              pageNumber: capturedPages.length + idx + 1,
+              createdAt: nowTs + idx,
+            }));
+          setCapturedPages((prev) => [...prev, ...newReceiptPages]);
+          setLimitNotice(`Auto-split ${newReceiptPages.length} separate receipts from 1 photo.`);
+          return;
+        }
+      }
 
       // Auto-trigger 3-Stage HD De-Blur Restoration when capture sharpness is below 48
       const autoTriggerHdDeblur = quality.sharpnessScore < 48;
@@ -380,10 +610,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         : { ...DEFAULT_ADJUSTMENTS };
 
       const processed = await processPageNonDestructive(fullResDataUrl, {
-        quad: detectedQuad,
-        edgeCurves: detectedEdgeCurves,
+        quad: scanMode === 'Long Receipt' ? IDENTITY_QUAD : detectedQuad,
+        edgeCurves:
+          scanMode === 'Long Receipt' ? getDefaultEdgeCurves(IDENTITY_QUAD) : detectedEdgeCurves,
         rotation: 0,
-        filter: filterToApply,
+        filter: scanMode === 'Long Receipt' ? 'original' : filterToApply,
         adjustments: captureAdjustments,
         maxDim: 1500,
       });
@@ -484,7 +715,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
       setCapturedPages((prev) => [...prev, newPage]);
       setStabilityFrames(0);
-      if (autoTriggerHdDeblur) {
+      if (scanMode === 'Long Receipt') {
+        if (sourceMode === 'studio') {
+          setLongReceiptStep((s) => s + 1);
+        }
+        setLimitNotice(
+          `Captured overlap frame ${capturedPages.length + 1}. Capture 2+ overlapping sections, then tap "Stitch Panorama".`
+        );
+      } else if (autoTriggerHdDeblur) {
         setLimitNotice('Low sharpness (<48) detected — auto-applied 3-Stage HD De-Blur Restoration.');
       } else if (hasCurvedEdges(detectedQuad, detectedEdgeCurves)) {
         setLimitNotice('Curved page borders unwrapped via 16×16 Coons-Patch Mesh Dewarp.');
@@ -528,10 +766,17 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const id = ctx.getImageData(0, 0, w, h);
       const gray = imageDataToGrayscale(id.data, w, h);
 
-      const det = detectDocumentQuadFromGrayscale(gray, w, h);
+      const det = detectDocumentQuadFromRgba(id.data, w, h);
       const qual = assessCaptureQuality(gray, w, h);
+      const meter = computeLiveOpticalMeter(id.data, w, h, det.quad);
       setQuadConfidence(det.confidence);
       setQuality(qual);
+      setOpticalMeter(meter);
+      if (scanMode === 'Multi-Receipt') {
+        setDetectedMultiReceipts(detectMultipleReceiptsFromRgba(id.data, w, h));
+      } else if (detectedMultiReceipts.length > 0) {
+        setDetectedMultiReceipts([]);
+      }
 
       // Only update frame corners/curves and auto-capture countdown when user hasn't manually locked handles
       if (!isManualQuadLocked && !activeDragHandle) {
@@ -561,9 +806,74 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     }, 280);
 
     return () => window.clearInterval(interval);
-  }, [activeDragHandle, autoCapture, captureCurrentFrame, isManualQuadLocked, sourceMode]);
+  }, [
+    activeDragHandle,
+    autoCapture,
+    captureCurrentFrame,
+    detectedMultiReceipts.length,
+    isManualQuadLocked,
+    scanMode,
+    sourceMode,
+  ]);
+
+  const handleStitchLongReceipt = async () => {
+    if (capturedPages.length < 2 || isProcessingShot) return;
+    setIsProcessingShot(true);
+    setLimitNotice(null);
+    try {
+      const frames = capturedPages.map((p) => p.processedDataUrl || p.originalDataUrl);
+      const stitched = await stitchReceiptDataUrls(frames);
+      const enhanced = await processPageNonDestructive(stitched.dataUrl, {
+        quad: IDENTITY_QUAD,
+        edgeCurves: getDefaultEdgeCurves(IDENTITY_QUAD),
+        rotation: 0,
+        filter: 'thermal_receipt',
+        adjustments: { ...DEFAULT_ADJUSTMENTS },
+        maxDim: 2400,
+      });
+      const stitchedPage: ScanPage = {
+        id: `page-${Date.now()}-stitched`,
+        pageNumber: 1,
+        originalDataUrl: stitched.dataUrl,
+        processedDataUrl: enhanced.dataUrl,
+        width: enhanced.width,
+        height: enhanced.height,
+        quad: IDENTITY_QUAD,
+        edgeCurves: getDefaultEdgeCurves(IDENTITY_QUAD),
+        rotation: 0,
+        filter: 'thermal_receipt',
+        adjustments: { ...DEFAULT_ADJUSTMENTS },
+        ocrText: '',
+        annotations: [],
+        createdAt: Date.now(),
+      };
+      setCapturedPages([stitchedPage]);
+      const avgConf = Math.round(
+        (stitched.seams.reduce((acc, s) => acc + s.confidence, 0) /
+          Math.max(1, stitched.seams.length)) *
+          100
+      );
+      setLimitNotice(
+        `Stitched ${frames.length} overlapping frames into 1 seamless receipt (${stitched.width}×${stitched.height}px, ${avgConf}% seam match).`
+      );
+    } catch {
+      setLimitNotice('Unable to align frames — ensure ~25–35% vertical text overlap between shots.');
+    } finally {
+      setIsProcessingShot(false);
+    }
+  };
 
   const handleShutterClick = () => {
+    if (
+      blurGuardEnabled &&
+      scanMode !== 'QR Code' &&
+      opticalMeter.focusScore < 45 &&
+      !pendingSoftShot
+    ) {
+      setPendingSoftShot({ focusScore: opticalMeter.focusScore });
+      return;
+    }
+    setPendingSoftShot(null);
     if (timerSec === 0) {
       void captureCurrentFrame();
       return;
@@ -595,14 +905,15 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const added: ScanPage[] = [];
       for (let i = 0; i < toProcess.length; i++) {
         const file = toProcess[i];
-        const dataUrl = await new Promise<string>((resolve, reject) => {
+        const rawDataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result));
           reader.onerror = reject;
           reader.readAsDataURL(file);
         });
+        const dataUrl = (await capImageDataUrlToArchivalDpi(rawDataUrl)).dataUrl;
 
-        // Auto-detect edges on imported photo
+        // Auto-detect edges on imported photo using chroma-aware RGBA detector
         const img = new Image();
         await new Promise<void>((res, rej) => {
           img.onload = () => res();
@@ -619,11 +930,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         let quad = FULL_FRAME_QUAD;
         let edgeCurves = getDefaultEdgeCurves(FULL_FRAME_QUAD);
         let autoDeblur = false;
+        let autoRotation: 0 | 90 | 180 | 270 = 0;
         if (ctx) {
           ctx.drawImage(img, 0, 0, aw, ah);
-          const gray = imageDataToGrayscale(ctx.getImageData(0, 0, aw, ah).data, aw, ah);
-          const det = detectDocumentQuadFromGrayscale(gray, aw, ah);
+          const rgba = ctx.getImageData(0, 0, aw, ah).data;
+          const gray = imageDataToGrayscale(rgba, aw, ah);
+          const det = detectDocumentQuadFromRgba(rgba, aw, ah);
           const qual = assessCaptureQuality(gray, aw, ah);
+          const orient = detectAutoOrientation(rgba, aw, ah);
           if (det.confidence > 0.5) {
             quad = det.quad;
             edgeCurves = det.edgeCurves;
@@ -631,7 +945,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           if (qual.sharpnessScore < 48) {
             autoDeblur = true;
           }
+          if (orient.rotationDelta !== 0 && orient.confidence >= 0.65) {
+            autoRotation = orient.rotationDelta;
+          }
         }
+        c.width = 0;
+        c.height = 0;
 
         const adjustments: ImageAdjustments = autoDeblur
           ? { ...DEFAULT_ADJUSTMENTS, sharpness: 45, deblurStrength: 65, deblurPreset: 'hd_deblur' }
@@ -640,7 +959,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         const processed = await processPageNonDestructive(dataUrl, {
           quad,
           edgeCurves,
-          rotation: 0,
+          rotation: autoRotation,
           filter: defaultFilter,
           adjustments,
           maxDim: 1500,
@@ -655,7 +974,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           height: processed.height,
           quad,
           edgeCurves,
-          rotation: 0,
+          rotation: autoRotation,
           filter: defaultFilter,
           adjustments,
           ocrText: '',
@@ -769,6 +1088,20 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           </button>
           <button
             type="button"
+            data-testid="blur-guard-toggle"
+            onClick={() => setBlurGuardEnabled((v) => !v)}
+            title="Warn before saving blurry or out-of-focus shots"
+            className={`px-2.5 h-8 rounded-full text-[11px] font-medium transition-colors whitespace-nowrap inline-flex items-center gap-1 cursor-pointer ${
+              blurGuardEnabled
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50'
+                : 'text-zinc-400 hover:bg-white/10 border border-white/10'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden md:inline">Blur Guard</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setAutoCapture((v) => !v)}
             className={`px-2.5 h-8 rounded-full text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
               autoCapture
@@ -830,7 +1163,12 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         <div
           ref={viewfinderRef}
           data-testid="scanner-viewfinder"
-          className="relative w-full max-w-[420px] aspect-[3/4] max-h-[55vh] rounded-2xl overflow-hidden border border-white/15 bg-black shadow-2xl select-none touch-none"
+          onClick={(e) => void handleViewfinderTapFocus(e)}
+          className={`relative w-full max-h-[55vh] rounded-2xl overflow-hidden border border-white/15 bg-black shadow-2xl select-none touch-none ${
+            scanMode === 'Multi-Receipt'
+              ? 'max-w-[560px] aspect-[3/2]'
+              : 'max-w-[420px] aspect-[3/4]'
+          }`}
         >
           {sourceMode === 'camera' ? (
             <video
@@ -847,62 +1185,100 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 src={studioDataUrl}
                 alt="Desk camera preview"
                 style={{ transform: `scale(${zoom})` }}
-                className="w-full h-full object-cover transition-transform duration-150"
+                className={`w-full h-full transition-transform duration-150 ${
+                  scanMode === 'Multi-Receipt' ? 'object-fill' : 'object-cover'
+                }`}
               />
             )
           )}
 
-          {/* Real-Time Auto-Crop Animated Edge Glow & 8-Node Quadratic Bezier Boundary */}
-          {scanMode !== 'QR Code' && (
-            <svg
-              viewBox="0 0 100 100"
-              preserveAspectRatio="none"
-              className="absolute inset-0 w-full h-full pointer-events-none"
-            >
-              {/* Outer Animated Confidence Glow Halo */}
-              <path
-                d={curvedSvgPath}
-                fill="none"
-                stroke={isHighConfidenceLock ? '#34D399' : '#F49342'}
-                strokeWidth="2.6"
-                strokeOpacity="0.45"
-                vectorEffect="non-scaling-stroke"
-                className="animate-pulse"
-              />
-              {/* Crisp Primary Bezier Document Boundary */}
-              <path
-                d={curvedSvgPath}
-                fill={
-                  isHighConfidenceLock
-                    ? 'rgba(16, 185, 129, 0.14)'
-                    : 'rgba(224, 83, 30, 0.14)'
-                }
-                stroke={isHighConfidenceLock ? '#10B981' : '#E0531E'}
-                strokeWidth="0.95"
-                vectorEffect="non-scaling-stroke"
-              />
-              {/* Internal 4x4 Coons-Patch Dewarp Grid Preview when curved edges are active */}
-              {isCurvedBorderActive && (
-                <g stroke={isHighConfidenceLock ? '#34D399' : '#F2913D'} strokeOpacity="0.28" strokeWidth="0.35" strokeDasharray="1.5 1.5">
-                  <line
-                    x1={detectedEdgeCurves[0].x * 100}
-                    y1={detectedEdgeCurves[0].y * 100}
-                    x2={detectedEdgeCurves[2].x * 100}
-                    y2={detectedEdgeCurves[2].y * 100}
-                  />
-                  <line
-                    x1={detectedEdgeCurves[3].x * 100}
-                    y1={detectedEdgeCurves[3].y * 100}
-                    x2={detectedEdgeCurves[1].x * 100}
-                    y2={detectedEdgeCurves[1].y * 100}
-                  />
-                </g>
-              )}
-            </svg>
+          {/* Real-Time Auto-Crop Animated Edge Glow & 8-Node Quadratic Bezier Boundary (or Multi-Receipt Quads) */}
+          {scanMode === 'Multi-Receipt' && detectedMultiReceipts.length > 0 ? (
+            <>
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className="absolute inset-0 w-full h-full pointer-events-none"
+              >
+                {detectedMultiReceipts.map((reg) => {
+                  const pts = reg.quad.map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(' ');
+                  return (
+                    <polygon
+                      key={reg.id}
+                      points={pts}
+                      fill="rgba(16, 185, 129, 0.16)"
+                      stroke="#10B981"
+                      strokeWidth="2"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  );
+                })}
+              </svg>
+              {detectedMultiReceipts.map((reg, idx) => {
+                const cx = (reg.quad[0].x + reg.quad[2].x) * 50;
+                const cy = (reg.quad[0].y + reg.quad[2].y) * 50;
+                return (
+                  <span
+                    key={`${reg.id}-cam-badge`}
+                    style={{ left: `${cx}%`, top: `${cy}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-[#0B0B0D]/90 border-2 border-emerald-400 text-white text-xs font-mono font-bold flex items-center justify-center shadow-lg pointer-events-none"
+                  >
+                    {idx + 1}
+                  </span>
+                );
+              })}
+            </>
+          ) : (
+            scanMode !== 'QR Code' && (
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className="absolute inset-0 w-full h-full pointer-events-none"
+              >
+                {/* Outer Animated Confidence Glow Halo */}
+                <path
+                  d={curvedSvgPath}
+                  fill="none"
+                  stroke={isHighConfidenceLock ? '#34D399' : '#F49342'}
+                  strokeWidth="2.6"
+                  strokeOpacity="0.45"
+                  vectorEffect="non-scaling-stroke"
+                />
+                {/* Crisp Primary Bezier Document Boundary */}
+                <path
+                  d={curvedSvgPath}
+                  fill={
+                    isHighConfidenceLock
+                      ? 'rgba(16, 185, 129, 0.14)'
+                      : 'rgba(224, 83, 30, 0.14)'
+                  }
+                  stroke={isHighConfidenceLock ? '#10B981' : '#E0531E'}
+                  strokeWidth="0.95"
+                  vectorEffect="non-scaling-stroke"
+                />
+                {/* Internal 4x4 Coons-Patch Dewarp Grid Preview when curved edges are active */}
+                {isCurvedBorderActive && (
+                  <g stroke={isHighConfidenceLock ? '#34D399' : '#F2913D'} strokeOpacity="0.28" strokeWidth="0.35" strokeDasharray="1.5 1.5">
+                    <line
+                      x1={detectedEdgeCurves[0].x * 100}
+                      y1={detectedEdgeCurves[0].y * 100}
+                      x2={detectedEdgeCurves[2].x * 100}
+                      y2={detectedEdgeCurves[2].y * 100}
+                    />
+                    <line
+                      x1={detectedEdgeCurves[3].x * 100}
+                      y1={detectedEdgeCurves[3].y * 100}
+                      x2={detectedEdgeCurves[1].x * 100}
+                      y2={detectedEdgeCurves[1].y * 100}
+                    />
+                  </g>
+                )}
+              </svg>
+            )
           )}
 
           {/* Pre-Capture 8-Handle Interactive Edge-Correction Drag Interface (4 Corners + 4 Curved Mid-Edges) */}
-          {scanMode !== 'QR Code' && (
+          {scanMode !== 'QR Code' && scanMode !== 'Multi-Receipt' && (
             <>
               {/* 4 Corner Handles */}
               {detectedQuad.map((pt, i) => (
@@ -1037,6 +1413,59 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             </div>
           )}
 
+          {/* Tap-to-Focus Reticle */}
+          {tapFocusPoint && (
+            <div
+              style={{ left: `${tapFocusPoint.xPct}%`, top: `${tapFocusPoint.yPct}%` }}
+              className="absolute -translate-x-1/2 -translate-y-1/2 w-14 h-14 rounded-xl border-2 border-[#F2913D] pointer-events-none flex items-center justify-center shadow-lg"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[#F2913D]" />
+            </div>
+          )}
+
+          {/* Blurry-Shot Confirmation Guard Overlay */}
+          {pendingSoftShot && (
+            <div
+              data-testid="blur-guard-prompt"
+              className="absolute inset-0 z-20 bg-black/75 backdrop-blur-sm flex items-center justify-center p-5"
+            >
+              <div className="w-full max-w-xs rounded-2xl bg-[#161619] border border-amber-400/40 p-4 text-center space-y-3 shadow-2xl">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-300 flex items-center justify-center mx-auto">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <div className="text-sm font-semibold text-white">
+                    Shot looks soft (Focus {pendingSoftShot.focusScore}/100)
+                  </div>
+                  <p className="text-xs text-zinc-400">
+                    Hold steady or tap the document to refocus before saving.
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    data-testid="blur-guard-retake-btn"
+                    onClick={() => setPendingSoftShot(null)}
+                    className="min-h-[38px] px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    Retake
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="blur-guard-keep-btn"
+                    onClick={() => {
+                      setPendingSoftShot(null);
+                      void captureCurrentFrame();
+                    }}
+                    className="min-h-[38px] px-3 py-2 rounded-xl bg-[#D4471A] hover:bg-[#B83912] text-xs font-semibold text-white cursor-pointer"
+                  >
+                    Keep Anyway
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Countdown Overlay */}
           {countdown !== null && (
             <div className="absolute inset-0 bg-black/45 flex items-center justify-center">
@@ -1049,18 +1478,15 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             <div
               data-testid="autocrop-status-badge"
               className={`px-2.5 py-1 rounded-md backdrop-blur-md text-[11px] font-medium border flex items-center gap-1.5 ${
-                isHighConfidenceLock
+                isHighConfidenceLock || (scanMode === 'Multi-Receipt' && detectedMultiReceipts.length > 0)
                   ? 'bg-emerald-950/85 border-emerald-500/50 text-emerald-200'
                   : 'bg-black/80 border-[#E0531E]/50 text-amber-200'
               }`}
             >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  isHighConfidenceLock ? 'bg-emerald-400 animate-pulse' : 'bg-[#E0531E]'
-                }`}
-              />
               <span>
-                {isManualQuadLocked
+                {scanMode === 'Multi-Receipt'
+                  ? `Multi-Receipt Split · ${detectedMultiReceipts.length} Detected`
+                  : isManualQuadLocked
                   ? isCurvedBorderActive
                     ? 'Curved Mesh Frame Locked'
                     : 'Manual Frame Locked'
@@ -1070,7 +1496,11 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               </span>
             </div>
 
-            {isManualQuadLocked ? (
+            {scanMode === 'Multi-Receipt' ? (
+              <div className="px-2 py-1 rounded-md bg-black/75 backdrop-blur-sm text-[10px] font-mono text-emerald-300">
+                Single-Shot Auto-Split
+              </div>
+            ) : isManualQuadLocked ? (
               <button
                 type="button"
                 data-testid="resume-autocrop-btn"
@@ -1089,7 +1519,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           </div>
 
           {/* Bottom Viewfinder Guidance Strip */}
-          {scanMode !== 'QR Code' && (
+          {scanMode !== 'QR Code' && scanMode !== 'Multi-Receipt' && (
             <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between pointer-events-none">
               <span className="px-2 py-0.5 rounded bg-black/70 text-[10px] text-zinc-300">
                 Drag 4 corners or 4 diamonds to curve-fit borders before snapshot
@@ -1112,44 +1542,149 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           )}
         </div>
 
-        {/* Zoom & Live Quality Strip */}
-        <div className="mt-3 flex flex-wrap items-center justify-center gap-3 sm:gap-4 text-xs text-zinc-400">
-          <label className="inline-flex items-center gap-2">
-            <ZoomIn className="w-3.5 h-3.5" />
-            <span className="font-mono tabular-nums">{zoom.toFixed(1)}x</span>
-            <input
-              type="range"
-              min="1"
-              max="2.5"
-              step="0.1"
-              value={zoom}
-              onChange={(e) => setZoom(Number(e.target.value))}
-              aria-label="Camera zoom"
-              className="w-24 accent-[#D4471A]"
-            />
-          </label>
-          <span className="font-mono tabular-nums">
-            Sharpness {quality.sharpnessScore}{' '}
-            {quality.sharpnessScore < 48 ? '(Auto HD De-Blur Armed)' : '(Crisp)'}
-          </span>
-          <span className="font-mono tabular-nums">Light {quality.meanBrightness}</span>
-          {sourceMode === 'camera' && (
-            <button
-              type="button"
-              onClick={() => {
-                setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'));
-                void startCamera();
-              }}
-              className="inline-flex items-center gap-1 text-zinc-300 hover:text-white cursor-pointer"
+        {/* Live Focus & Exposure Quality Meter + Zoom */}
+        <div
+          data-testid="live-optical-meter"
+          className="mt-2.5 w-full max-w-[520px] px-3 py-2 rounded-xl bg-white/[0.05] border border-white/10 space-y-1.5"
+        >
+          <div className="grid grid-cols-2 gap-3 text-[11px]">
+            {/* Focus Sharpness Meter */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 text-zinc-300 font-medium">
+                  <Focus className="w-3 h-3 text-emerald-400" />
+                  Focus
+                </span>
+                <span
+                  data-testid="optical-focus-readout"
+                  className={`font-mono tabular-nums font-semibold ${
+                    opticalMeter.focusScore >= 68
+                      ? 'text-emerald-400'
+                      : opticalMeter.focusScore >= 46
+                      ? 'text-amber-300'
+                      : 'text-red-400'
+                  }`}
+                >
+                  {opticalMeter.focusScore}/100 · {opticalMeter.focusLabel}
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-150 ${
+                    opticalMeter.focusScore >= 68
+                      ? 'bg-emerald-400'
+                      : opticalMeter.focusScore >= 46
+                      ? 'bg-amber-400'
+                      : 'bg-red-500'
+                  }`}
+                  style={{ width: `${Math.max(4, opticalMeter.focusScore)}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Exposure EV Meter */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 text-zinc-300 font-medium">
+                  <Sun className="w-3 h-3 text-[#F2913D]" />
+                  Exposure
+                </span>
+                <span
+                  data-testid="optical-exposure-readout"
+                  className={`font-mono tabular-nums font-semibold ${
+                    opticalMeter.exposureLabel === 'Balanced'
+                      ? 'text-emerald-400'
+                      : 'text-amber-300'
+                  }`}
+                >
+                  {opticalMeter.exposureEv >= 0 ? '+' : ''}
+                  {opticalMeter.exposureEv.toFixed(1)} EV · {opticalMeter.exposureLabel}
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full bg-white/10 relative overflow-hidden">
+                <div className="absolute inset-y-0 left-1/2 w-0.5 bg-white/35" />
+                <div
+                  className={`h-full transition-all duration-150 ${
+                    opticalMeter.exposureLabel === 'Balanced' ? 'bg-emerald-400' : 'bg-[#F2913D]'
+                  }`}
+                  style={{
+                    width: `${Math.max(6, Math.min(100, ((opticalMeter.exposureEv + 2) / 4) * 100))}%`,
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.08] text-[11px] text-zinc-400">
+            <span
+              className={`inline-flex items-center gap-1.5 ${
+                !opticalMeter.overallReady ? 'text-amber-300 font-medium' : 'text-zinc-300'
+              }`}
             >
-              <FlipHorizontal className="w-3.5 h-3.5" />
-              Flip
-            </button>
-          )}
+              {!opticalMeter.overallReady && <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
+              {scanMode === 'Multi-Receipt' && detectedMultiReceipts.length > 0
+                ? `${detectedMultiReceipts.length} receipts detected — shutter splits all at once`
+                : scanMode === 'Long Receipt'
+                ? `Frame ${longReceiptStep + 1} · Overlap ~30% vertically, then Stitch Panorama`
+                : opticalMeter.warningMessage ?? 'Focus & exposure optimal — ready to capture'}
+            </span>
+
+            <div className="flex items-center gap-3 shrink-0">
+              <label className="inline-flex items-center gap-1.5">
+                <ZoomIn className="w-3.5 h-3.5" />
+                <span className="font-mono tabular-nums">{zoom.toFixed(1)}x</span>
+                <input
+                  type="range"
+                  min="1"
+                  max="2.5"
+                  step="0.1"
+                  value={zoom}
+                  onChange={(e) => setZoom(Number(e.target.value))}
+                  aria-label="Camera zoom"
+                  className="w-16 accent-[#D4471A]"
+                />
+              </label>
+              {sourceMode === 'camera' && videoDevices.length > 1 && (
+                <select
+                  aria-label="Select camera lens"
+                  data-testid="camera-lens-select"
+                  value={selectedDeviceId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSelectedDeviceId(nextId);
+                    void startCamera(false, nextId);
+                  }}
+                  className="h-7 px-2 rounded-md bg-white/10 border border-white/15 text-[11px] text-zinc-100 max-w-[130px]"
+                >
+                  {videoDevices.map((dev, idx) => (
+                    <option key={dev.deviceId} value={dev.deviceId} className="bg-[#111114] text-white">
+                      {dev.label || `Camera Lens ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {sourceMode === 'camera' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedDeviceId('');
+                    setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'));
+                    void startCamera(false, '');
+                  }}
+                  className="inline-flex items-center gap-1 text-zinc-300 hover:text-white cursor-pointer"
+                >
+                  <FlipHorizontal className="w-3.5 h-3.5" />
+                  Flip
+                </button>
+              )}
+            </div>
+          </div>
         </div>
 
         {limitNotice && (
-          <div className="mt-2 text-xs text-emerald-400 font-medium">{limitNotice}</div>
+          <div className="mt-1.5 text-xs text-emerald-400 font-medium text-center max-w-lg">
+            {limitNotice}
+          </div>
         )}
       </div>
 
@@ -1204,9 +1739,24 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 </button>
               </div>
             ))}
+            {scanMode === 'Long Receipt' && capturedPages.length >= 2 && (
+              <button
+                type="button"
+                data-testid="camera-stitch-receipt-btn"
+                disabled={isProcessingShot}
+                onClick={() => void handleStitchLongReceipt()}
+                className="shrink-0 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                Stitch Panorama ({capturedPages.length})
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setCapturedPages([])}
+              onClick={() => {
+                setCapturedPages([]);
+                setLongReceiptStep(0);
+              }}
               className="shrink-0 px-2.5 py-1.5 rounded-md text-xs text-zinc-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />

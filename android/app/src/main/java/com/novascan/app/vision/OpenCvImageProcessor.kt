@@ -552,7 +552,8 @@ class OpenCvImageProcessor @Inject constructor() {
     }
 
     /**
-     * 16x16 Coons-Patch Bilinear Surface Mesh Dewarping via OpenCV Imgproc.remap.
+     * 16x16 Coons-Patch Bilinear Surface Mesh Dewarping via OpenCV Imgproc.remap
+     * with optional 3D Book-Spine Foreshortening Arc-Length Compensation.
      * Unwraps curved book spreads and curled receipts bounded by 4 corner nodes (quad)
      * and 4 quadratic Bezier mid-edge control nodes (edgeCurves: [TM, RM, BM, LM]).
      */
@@ -560,7 +561,9 @@ class OpenCvImageProcessor @Inject constructor() {
         src: Mat,
         quad: QuadPoints,
         edgeCurves: QuadPoints,
-        divisions: Int = 16
+        divisions: Int = 16,
+        spineStretchPercent: Int = 0,
+        spineSide: String = "left"
     ): Mat {
         val w = src.cols().toDouble()
         val h = src.rows().toDouble()
@@ -597,6 +600,22 @@ class OpenCvImageProcessor @Inject constructor() {
             )
         }
 
+        val stretchS = spineStretchPercent.coerceIn(0, 100) / 100.0
+        val powerP = 1.0 + stretchS * 0.85
+        fun remapSpineU(uRaw: Double): Double {
+            val uClamped = uRaw.coerceIn(0.0, 1.0)
+            if (stretchS <= 0.005) return uClamped
+            return when (spineSide) {
+                "right" -> 1.0 - Math.pow(1.0 - uClamped, powerP)
+                "both" -> if (uClamped < 0.5) {
+                    0.5 * Math.pow(2.0 * uClamped, powerP)
+                } else {
+                    1.0 - 0.5 * Math.pow(2.0 * (1.0 - uClamped), powerP)
+                }
+                else -> Math.pow(uClamped, powerP)
+            }
+        }
+
         // Evaluate 16x16 Coons-Patch mesh grid and upsample to full remap tables
         val meshX = Mat(divisions + 1, divisions + 1, CvType.CV_32FC1)
         val meshY = Mat(divisions + 1, divisions + 1, CvType.CV_32FC1)
@@ -605,13 +624,21 @@ class OpenCvImageProcessor @Inject constructor() {
             val leftPt = evalBezier(tl, cLeft, bl, v)
             val rightPt = evalBezier(tr, cRight, br, v)
             for (c in 0..divisions) {
-                val u = c.toDouble() / divisions.toDouble()
-                val topPt = evalBezier(tl, cTop, tr, u)
-                val bottomPt = evalBezier(bl, cBottom, br, u)
-                val cornerX = (1.0 - u) * (1.0 - v) * tl.x + u * (1.0 - v) * tr.x + u * v * br.x + (1.0 - u) * v * bl.x
-                val cornerY = (1.0 - u) * (1.0 - v) * tl.y + u * (1.0 - v) * tr.y + u * v * br.y + (1.0 - u) * v * bl.y
-                val px = (1.0 - v) * topPt.x + v * bottomPt.x + (1.0 - u) * leftPt.x + u * rightPt.x - cornerX
-                val py = (1.0 - v) * topPt.y + v * bottomPt.y + (1.0 - u) * leftPt.y + u * rightPt.y - cornerY
+                val uMapped = remapSpineU(c.toDouble() / divisions.toDouble())
+                val topPt = evalBezier(tl, cTop, tr, uMapped)
+                val bottomPt = evalBezier(bl, cBottom, br, uMapped)
+                val cornerX =
+                    (1.0 - uMapped) * (1.0 - v) * tl.x +
+                        uMapped * (1.0 - v) * tr.x +
+                        uMapped * v * br.x +
+                        (1.0 - uMapped) * v * bl.x
+                val cornerY =
+                    (1.0 - uMapped) * (1.0 - v) * tl.y +
+                        uMapped * (1.0 - v) * tr.y +
+                        uMapped * v * br.y +
+                        (1.0 - uMapped) * v * bl.y
+                val px = (1.0 - v) * topPt.x + v * bottomPt.x + (1.0 - uMapped) * leftPt.x + uMapped * rightPt.x - cornerX
+                val py = (1.0 - v) * topPt.y + v * bottomPt.y + (1.0 - uMapped) * leftPt.y + uMapped * rightPt.y - cornerY
                 meshX.put(r, c, px)
                 meshY.put(r, c, py)
             }

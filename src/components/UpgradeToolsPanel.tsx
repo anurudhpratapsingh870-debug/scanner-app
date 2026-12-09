@@ -14,7 +14,7 @@ import { buildDocxFromDocument, buildXlsxFromDocument, buildXlsxFromRows } from 
 import { composeTwoSideIdSheet, splitBookSpreadImage } from '../vision/idAndBookLayout';
 import { buildExpenseLedger, expenseLedgerToCsv } from '../finance/expenseTracker';
 import { buildPdfFromDocument, mergePdfBytes, triggerFileDownload } from '../pdf/pdfEngine';
-import { formatBytes } from '../storage/documentDb';
+import { formatBytes, hydrateDocumentPages } from '../storage/documentDb';
 
 interface UpgradeToolsPanelProps {
   activeTool: 'office' | 'idbook' | 'expenses';
@@ -33,6 +33,22 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+function formatCurrency(amount: number, currency = 'USD'): string {
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: currency || 'USD',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount);
+  } catch {
+    return `${currency || 'USD'} ${amount.toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+}
+
 export const UpgradeToolsPanel: React.FC<UpgradeToolsPanelProps> = ({
   activeTool,
   documents,
@@ -46,18 +62,33 @@ export const UpgradeToolsPanel: React.FC<UpgradeToolsPanelProps> = ({
   const selectedOfficeDoc = activeDocs.find((d) => d.id === officeDocId) ?? activeDocs[0];
 
   // ID Two-Side & Book Split State
-  const [idFrontUrl, setIdFrontUrl] = useState<string>(activeDocs[0]?.pages[0]?.processedDataUrl ?? '');
+  const [idFrontUrl, setIdFrontUrl] = useState<string>(
+    activeDocs[0]?.pages[0]?.processedDataUrl || activeDocs[0]?.thumbnailDataUrl || ''
+  );
   const [idBackUrl, setIdBackUrl] = useState<string>(
-    activeDocs[1]?.pages[0]?.processedDataUrl ?? activeDocs[0]?.pages[1]?.processedDataUrl ?? ''
+    activeDocs[1]?.pages[0]?.processedDataUrl ||
+      activeDocs[1]?.thumbnailDataUrl ||
+      activeDocs[0]?.pages[1]?.processedDataUrl ||
+      ''
   );
   const [idResultUrl, setIdResultUrl] = useState<string>('');
-  const [bookSpreadUrl, setBookSpreadUrl] = useState<string>(activeDocs[0]?.pages[0]?.processedDataUrl ?? '');
+  const [bookSpreadUrl, setBookSpreadUrl] = useState<string>(
+    activeDocs[0]?.pages[0]?.processedDataUrl || activeDocs[0]?.thumbnailDataUrl || ''
+  );
   const [bookSplitRatio, setBookSplitRatio] = useState<number>(0.5);
   const [bookSplitResult, setBookSplitResult] = useState<{ left: string; right: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Expense Tracker Ledger (live aggregated from all Receipts & Invoices)
-  const expenseReport = useMemo(() => buildExpenseLedger(activeDocs), [activeDocs]);
+  // Expense Tracker Ledger (defaults to Receipts & Invoices so contracts don't skew tax reports)
+  const [receiptsOnly, setReceiptsOnly] = useState<boolean>(true);
+  const expenseSourceDocs = useMemo(
+    () =>
+      receiptsOnly
+        ? activeDocs.filter((d) => d.docType === 'Receipt' || d.docType === 'Invoice')
+        : activeDocs,
+    [activeDocs, receiptsOnly]
+  );
+  const expenseReport = useMemo(() => buildExpenseLedger(expenseSourceDocs), [expenseSourceDocs]);
   const [selectedMonth, setSelectedMonth] = useState<string>('ALL');
   const filteredEntries = useMemo(
     () =>
@@ -173,7 +204,8 @@ export const UpgradeToolsPanel: React.FC<UpgradeToolsPanelProps> = ({
     setBusy(true);
     try {
       const pdfs: Uint8Array[] = [];
-      for (const d of receiptDocs) {
+      for (const rawDoc of receiptDocs) {
+        const d = await hydrateDocumentPages(rawDoc);
         pdfs.push(
           await buildPdfFromDocument(d, {
             quality: 'balanced',
@@ -470,18 +502,23 @@ export const UpgradeToolsPanel: React.FC<UpgradeToolsPanelProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div className="p-4 rounded-2xl bg-[#F4F4F6] dark:bg-[#1F1B1B]">
           <div className="text-xs text-zinc-500 dark:text-zinc-400">Total Tracked Spend</div>
-          <div className="mt-1 font-display text-2xl font-semibold tabular-nums text-[#111114] dark:text-white">
-            {expenseReport.currency} {expenseReport.totalSpend.toFixed(2)}
+          <div
+            data-testid="expense-total-spend"
+            className="mt-1 font-display text-2xl font-semibold tabular-nums text-[#111114] dark:text-white"
+          >
+            {formatCurrency(expenseReport.totalSpend, expenseReport.currency)}
           </div>
         </div>
         <div className="p-4 rounded-2xl bg-[#F4F4F6] dark:bg-[#1F1B1B]">
           <div className="text-xs text-zinc-500 dark:text-zinc-400">Deductible Tax Captured</div>
           <div className="mt-1 font-display text-2xl font-semibold tabular-nums text-[#C83E14] dark:text-[#F28C38]">
-            {expenseReport.currency} {expenseReport.totalTax.toFixed(2)}
+            {formatCurrency(expenseReport.totalTax, expenseReport.currency)}
           </div>
         </div>
         <div className="p-4 rounded-2xl bg-[#F4F4F6] dark:bg-[#1F1B1B]">
-          <div className="text-xs text-zinc-500 dark:text-zinc-400">Receipts &amp; Invoices</div>
+          <div className="text-xs text-zinc-500 dark:text-zinc-400">
+            {receiptsOnly ? 'Receipts & Invoices' : 'Documents Tracked'}
+          </div>
           <div className="mt-1 font-display text-2xl font-semibold tabular-nums text-[#111114] dark:text-white">
             {expenseReport.entries.length}
           </div>
@@ -502,7 +539,7 @@ export const UpgradeToolsPanel: React.FC<UpgradeToolsPanelProps> = ({
                     {cat.category} ({cat.count})
                   </span>
                   <span className="font-mono tabular-nums text-zinc-600 dark:text-zinc-300">
-                    {expenseReport.currency} {cat.total.toFixed(2)} · {cat.sharePercent}%
+                    {formatCurrency(cat.total, expenseReport.currency)} · {cat.sharePercent}%
                   </span>
                 </div>
                 <div className="h-2 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
@@ -517,12 +554,48 @@ export const UpgradeToolsPanel: React.FC<UpgradeToolsPanelProps> = ({
         </div>
       )}
 
-      {/* Month Filter + Ledger Table */}
+      {/* Scope + Month Filter + Ledger Table */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs font-semibold text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">
-            Itemized Tax Ledger
+          <div className="flex items-center gap-2">
+            <div className="text-xs font-semibold text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">
+              Itemized Tax Ledger
+            </div>
+            <div
+              data-testid="expense-scope-toggle"
+              className="inline-flex rounded-full bg-[#F4F4F6] dark:bg-[#231F1F] p-0.5 border border-black/[0.05] dark:border-white/[0.06]"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setReceiptsOnly(true);
+                  setSelectedMonth('ALL');
+                }}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
+                  receiptsOnly
+                    ? 'bg-[#0B0B0D] dark:bg-[#E0531E] text-white'
+                    : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
+                }`}
+              >
+                Receipts &amp; Invoices
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setReceiptsOnly(false);
+                  setSelectedMonth('ALL');
+                }}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
+                  !receiptsOnly
+                    ? 'bg-[#0B0B0D] dark:bg-[#E0531E] text-white'
+                    : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
+                }`}
+              >
+                All Docs
+              </button>
+            </div>
           </div>
+
           <div className="flex items-center gap-1.5 overflow-x-auto">
             <button
               type="button"
@@ -570,10 +643,10 @@ export const UpgradeToolsPanel: React.FC<UpgradeToolsPanelProps> = ({
                   <td className="px-3.5 py-2.5 font-medium text-[#111114] dark:text-white">{entry.merchant}</td>
                   <td className="px-3.5 py-2.5 text-zinc-600 dark:text-zinc-300">{entry.category}</td>
                   <td className="px-3.5 py-2.5 font-mono tabular-nums text-right text-zinc-500">
-                    {entry.tax.toFixed(2)}
+                    {formatCurrency(entry.tax, entry.currency)}
                   </td>
                   <td className="px-3.5 py-2.5 font-mono tabular-nums font-semibold text-right text-[#111114] dark:text-white">
-                    {entry.currency} {entry.total.toFixed(2)}
+                    {formatCurrency(entry.total, entry.currency)}
                   </td>
                 </tr>
               ))}

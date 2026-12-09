@@ -3,6 +3,7 @@ import {
   type FilterPreset,
   type ImageAdjustments,
   type QuadPoints,
+  type SpineSide,
 } from '../types/document';
 import {
   applyHomography,
@@ -12,6 +13,20 @@ import {
   hasCurvedEdges,
   IDENTITY_QUAD,
 } from './perspective';
+import {
+  applyFineDeskewRotation,
+  applySpecularGlareReduction,
+  detectFineDeskewAngle,
+} from './deskewAndGlare';
+import {
+  applyBleedThroughSuppression,
+  applyFingerEdgeRemoval,
+  applyFoldCreaseFlattening,
+  applyMoireRemoval,
+  detectAutoOrientation,
+} from './opticalRecovery';
+
+export { detectFineDeskewAngle, detectAutoOrientation };
 
 export interface FilterDefinition {
   id: FilterPreset;
@@ -32,6 +47,10 @@ export const FILTER_PRESETS: FilterDefinition[] = [
   { id: 'high_contrast', label: 'High Contrast', shortLabel: 'Contrast', description: 'Aggressive S-curve contrast and edge clarity' },
   { id: 'natural', label: 'Natural', shortLabel: 'Natural', description: 'Warm paper preservation with gentle noise cleanup' },
   { id: 'clean_background', label: 'Clean Background', shortLabel: 'Clean BG', description: 'Removes uneven shadows and background paper grain' },
+  { id: 'whiteboard', label: 'Whiteboard Markers', shortLabel: 'Whiteboard', description: 'Whitens glossy boards while boosting red, blue & green markers' },
+  { id: 'chalkboard', label: 'Chalkboard Mode', shortLabel: 'Chalkboard', description: 'Deepens dark slate and clears chalk dust for bright legibility' },
+  { id: 'thermal_receipt', label: 'Thermal Receipt', shortLabel: 'Thermal', description: 'Low-gamma ink rescue for faded thermal paper receipts' },
+  { id: 'stamp_signature', label: 'Stamp & Signature', shortLabel: 'Stamp/Sig', description: 'Pure #FFFFFF paper while protecting wet blue signatures & red stamps' },
 ];
 
 function clampByte(v: number): number {
@@ -99,12 +118,14 @@ export function warpPerspectiveCanvas(
   source: HTMLImageElement | HTMLCanvasElement,
   quad: QuadPoints,
   maxDim = 1600,
-  edgeCurves?: QuadPoints
+  edgeCurves?: QuadPoints,
+  spineStretch = 0,
+  spineSide: SpineSide = 'left'
 ): HTMLCanvasElement {
   const srcW = source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
   const srcH = source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height;
 
-  const isCurved = hasCurvedEdges(quad, edgeCurves);
+  const isCurved = hasCurvedEdges(quad, edgeCurves, spineStretch);
   const isIdentity =
     !isCurved &&
     Math.abs(quad[0].x) < 0.005 &&
@@ -148,7 +169,7 @@ export function warpPerspectiveCanvas(
 
   const DIVS = 16;
   const coonsMeshPx = isCurved
-    ? buildCoonsPatchMesh16x16(quad, edgeCurves, DIVS).map((row) =>
+    ? buildCoonsPatchMesh16x16(quad, edgeCurves, DIVS, spineStretch, spineSide).map((row) =>
         row.map((pt) => ({ x: pt.x * (rw - 1), y: pt.y * (rh - 1) }))
       )
     : null;
@@ -278,7 +299,35 @@ export function applyFilterAndAdjustments(
   filter: FilterPreset,
   adjustments: ImageAdjustments = DEFAULT_ADJUSTMENTS
 ): ImageData {
-  const { width, height, data } = imageData;
+  const { width, height } = imageData;
+  // Pre-passes: optical & paper recovery before primary scan filter
+  let working: Uint8ClampedArray = new Uint8ClampedArray(imageData.data);
+  const deskewAngle = adjustments.deskewAngle ?? 0;
+  if (Math.abs(deskewAngle) >= 0.05) {
+    working = applyFineDeskewRotation(working, width, height, deskewAngle);
+  }
+  const fingerStrength = adjustments.fingerRemoval ?? 0;
+  if (fingerStrength > 2) {
+    working = applyFingerEdgeRemoval(working, width, height, fingerStrength);
+  }
+  const moireStrength = adjustments.moireRemoval ?? 0;
+  if (moireStrength > 2) {
+    working = applyMoireRemoval(working, width, height, moireStrength);
+  }
+  const glareStrength = adjustments.glareReduction ?? 0;
+  if (glareStrength > 2) {
+    working = applySpecularGlareReduction(working, width, height, glareStrength);
+  }
+  const creaseStrength = adjustments.creaseFlattening ?? 0;
+  if (creaseStrength > 2) {
+    working = applyFoldCreaseFlattening(working, width, height, creaseStrength);
+  }
+  const bleedStrength = adjustments.bleedThroughSuppression ?? 0;
+  if (bleedStrength > 2) {
+    working = applyBleedThroughSuppression(working, width, height, bleedStrength);
+  }
+
+  const data = working;
   const out = new Uint8ClampedArray(data);
 
   const needsIntegral =
@@ -286,13 +335,25 @@ export function applyFilterAndAdjustments(
     filter === 'bw' ||
     filter === 'magic_color' ||
     filter === 'clean_background' ||
-    filter === 'auto_enhance';
+    filter === 'auto_enhance' ||
+    filter === 'whiteboard' ||
+    filter === 'chalkboard' ||
+    filter === 'thermal_receipt' ||
+    filter === 'stamp_signature';
+
+  const needsMorphMax =
+    filter === 'whiteboard' || filter === 'thermal_receipt' || filter === 'stamp_signature';
 
   let gray: Uint8Array | null = null;
   let integral: Float64Array | null = null;
+  let morphMax: Uint8Array | null = null;
   if (needsIntegral) {
     gray = imageDataToGrayscale(data, width, height);
     integral = buildIntegralImage(gray, width, height);
+    if (needsMorphMax) {
+      const rMorph = Math.max(5, Math.min(16, Math.round(Math.min(width, height) * 0.025)));
+      morphMax = computeMorphologicalMaxEnvelope(gray, width, height, rMorph);
+    }
   }
 
   // Adaptive radius proportional to page size
@@ -434,6 +495,122 @@ export function applyFilterAndAdjustments(
             }
             break;
           }
+
+          case 'whiteboard': {
+            // Whitens glossy whiteboard background while preserving & boosting colored dry-erase markers
+            const boxBg = getBoxMean(integral!, width, height, x, y, radius);
+            const envBg = morphMax ? morphMax[y * width + x] : boxBg;
+            const bg = Math.max(85, envBg * 0.65 + boxBg * 0.35);
+            const ratio = lum / bg;
+            const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+            if (ratio > 0.89 && chroma < 22) {
+              r = 255;
+              g = 255;
+              b = 255;
+            } else {
+              const gain = Math.min(1.75, 248 / bg);
+              const nr = r * gain;
+              const ng = g * gain;
+              const nb = b * gain;
+              const avg = (nr + ng + nb) / 3;
+              // Strongly boost colored marker ink (red/blue/green/purple) while deepening black markers
+              const satBoost = chroma >= 16 ? 1.85 : 1.15;
+              const darken = chroma >= 16 ? 0.86 : ratio < 0.78 ? 0.72 : 0.92;
+              r = clampByte((avg + (nr - avg) * satBoost) * darken);
+              g = clampByte((avg + (ng - avg) * satBoost) * darken);
+              b = clampByte((avg + (nb - avg) * satBoost) * darken);
+            }
+            break;
+          }
+
+          case 'chalkboard': {
+            // Clears dusty chalk haze on dark green/slate chalkboards and pops bright white/pastel chalk
+            const localBg = Math.max(20, getBoxMean(integral!, width, height, x, y, radius));
+            const diff = lum - localBg;
+            const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+            if (diff <= 14 && lum < 128) {
+              // Uniform rich dark slate chalkboard surface
+              const t = Math.max(0, Math.min(1, lum / 128));
+              r = clampByte(18 + t * 14);
+              g = clampByte(25 + t * 16);
+              b = clampByte(23 + t * 15);
+            } else {
+              // Bright chalk stroke: lift contrast & preserve pastel chalk hues (yellow/cyan/pink)
+              const boost = Math.min(2.15, 1.25 + Math.max(0, diff) / 70);
+              const nr = Math.min(255, (r - localBg * 0.55) * boost + 45);
+              const ng = Math.min(255, (g - localBg * 0.55) * boost + 45);
+              const nb = Math.min(255, (b - localBg * 0.55) * boost + 45);
+              const avg = (nr + ng + nb) / 3;
+              const sat = chroma > 18 ? 1.4 : 1.0;
+              r = clampByte(avg + (nr - avg) * sat);
+              g = clampByte(avg + (ng - avg) * sat);
+              b = clampByte(avg + (nb - avg) * sat);
+            }
+            break;
+          }
+
+          case 'thermal_receipt': {
+            // Low-gamma ink booster specifically tuned to rescue barely legible sun-faded thermal receipts
+            const boxBg = getBoxMean(integral!, width, height, x, y, Math.max(8, Math.round(radius * 0.7)));
+            const envBg = morphMax ? morphMax[y * width + x] : boxBg;
+            const bg = Math.max(90, envBg * 0.55 + boxBg * 0.45);
+            const drop = bg - lum;
+            const noiseFloor = 5.5 + 0.03 * Math.max(0, 255 - bg);
+            if (drop <= noiseFloor) {
+              r = 255;
+              g = 255;
+              b = 255;
+            } else {
+              // Aggressive low-gamma optical density curve pulls faint gray thermal digits to dark charcoal
+              const normInk = Math.min(1, (drop - noiseFloor) / Math.max(24, bg * 0.28));
+              const boosted = Math.pow(normInk, 0.44);
+              const c = clampByte(255 - boosted * 242);
+              r = c;
+              g = c;
+              b = c;
+            }
+            break;
+          }
+
+          case 'stamp_signature': {
+            // Whitens yellowed/aged paper to pure #FFFFFF while preserving colored official stamps & wet blue/red signatures
+            const boxBg = getBoxMean(integral!, width, height, x, y, radius);
+            const envBg = morphMax ? morphMax[y * width + x] : boxBg;
+            const bg = Math.max(80, envBg * 0.65 + boxBg * 0.35);
+            const ratio = lum / bg;
+            const maxC = Math.max(r, g, b);
+            const minC = Math.min(r, g, b);
+            const chroma = maxC - minC;
+            const isWarmPaperTint = r >= g && g >= b && (r - b) < 52 && ratio > 0.86;
+            const isBlueSig = b > r + 14 && b > g + 4;
+            const isRedStamp = r > g + 20 && r > b + 20;
+            const isColoredStamp = isBlueSig || isRedStamp || (chroma >= 26 && !isWarmPaperTint);
+
+            if (isColoredStamp) {
+              // Protect & enhance colored stamp/signature on pure white background
+              const gain = Math.min(1.65, 252 / bg);
+              const nr = r * gain;
+              const ng = g * gain;
+              const nb = b * gain;
+              const avg = (nr + ng + nb) / 3;
+              r = clampByte((avg + (nr - avg) * 1.55) * 0.92);
+              g = clampByte((avg + (ng - avg) * 1.55) * 0.92);
+              b = clampByte((avg + (nb - avg) * 1.55) * 0.92);
+            } else if (ratio > 0.89 || isWarmPaperTint) {
+              // Pure #FFFFFF paper neutralization (removes yellow aging completely)
+              r = 255;
+              g = 255;
+              b = 255;
+            } else {
+              // Crisp dark monochrome printed text
+              const t = Math.max(0, Math.min(1, (ratio - 0.56) / (0.89 - 0.56)));
+              const c = clampByte(14 + t * t * (3 - 2 * t) * 241);
+              r = c;
+              g = c;
+              b = c;
+            }
+            break;
+          }
         }
 
         out[idx] = r;
@@ -509,13 +686,22 @@ export function applyFilterAndAdjustments(
   }
 
   // 4. 3-Stage Extreme De-Blur & Razor-Sharp Ink Restoration Pass
-  const deblurStrength = adjustments.deblurStrength ?? DEFAULT_ADJUSTMENTS.deblurStrength ?? 0;
+  const stageConfig = resolveDeblurStageStrengths(adjustments);
+  const maxStageStrength = Math.max(
+    stageConfig.overallStrength,
+    stageConfig.illuminationStrength,
+    stageConfig.deconvolutionStrength,
+    stageConfig.shockFilterStrength
+  );
   const shouldDeblur =
     filter === 'original'
-      ? deblurStrength > (DEFAULT_ADJUSTMENTS.deblurStrength ?? 25)
-      : deblurStrength > 5;
+      ? maxStageStrength > (DEFAULT_ADJUSTMENTS.deblurStrength ?? 25) ||
+        adjustments.illuminationStrength !== undefined ||
+        adjustments.deconvolutionStrength !== undefined ||
+        adjustments.shockFilterStrength !== undefined
+      : maxStageStrength > 5;
   if (shouldDeblur && width > 5 && height > 5) {
-    applyThreeStageDeblur(out, width, height, deblurStrength);
+    applyThreeStageDeblur(out, width, height, stageConfig);
   }
 
   if (typeof ImageData !== 'undefined') {
@@ -524,48 +710,188 @@ export function applyFilterAndAdjustments(
   return { data: out, width, height, colorSpace: 'srgb' } as ImageData;
 }
 
+export interface DeblurStageConfig {
+  /** Master overall strength (0..100). Used as fallback for any individual stage not explicitly overridden. */
+  overallStrength?: number;
+  /** Stage 1: 35x35 O(1) Integral-Image Illumination Division strength (0..100) */
+  illuminationStrength?: number;
+  /** Stage 2: Dual-Scale Wiener / Unsharp Deconvolution strength (0..100) */
+  deconvolutionStrength?: number;
+  /** Stage 3: Morphological Shock-Filter Ink Restoration strength (0..100) */
+  shockFilterStrength?: number;
+  /** Luminance noise-floor gate threshold (default tau = 7) */
+  noiseGateThreshold?: number;
+}
+
 /**
- * 3-Stage Extreme De-Blur & Razor-Sharp Ink Restoration Pipeline:
- * - Stage 1: O(1) Integral-Image Illumination Division (35x35 window, r=17) to flatten shadows/haze
- * - Stage 2: Dual-Scale Wiener / Unsharp Deconvolution (fine sigma=0.9px, alpha1=1.85 + wide sigma=2.4px, alpha2=1.15)
- *   with a luminance noise-floor gate (tau_noise = 7) so flat paper grain is never amplified
- * - Stage 3: Morphological Shock-Filter Ink Contraction (kappa=0.42, contrast sigmoid gamma=1.55)
- *   that pulls soft gray blur halos back into crisp black ink glyph strokes.
+ * Resolves a unified or per-stage custom configuration into clamped [0..100] stage strengths.
  */
-export function applyThreeStageDeblur(
-  out: Uint8ClampedArray,
+export function resolveDeblurStageStrengths(
+  input: number | DeblurStageConfig | Partial<ImageAdjustments>
+): Required<DeblurStageConfig> {
+  if (typeof input === 'number') {
+    const clamped = Math.max(0, Math.min(100, input));
+    return {
+      overallStrength: clamped,
+      illuminationStrength: clamped,
+      deconvolutionStrength: clamped,
+      shockFilterStrength: clamped,
+      noiseGateThreshold: 7,
+    };
+  }
+  const overallRaw =
+    'overallStrength' in input && typeof input.overallStrength === 'number'
+      ? input.overallStrength
+      : 'deblurStrength' in input && typeof input.deblurStrength === 'number'
+        ? input.deblurStrength
+        : DEFAULT_ADJUSTMENTS.deblurStrength ?? 25;
+  const overall = Math.max(0, Math.min(100, overallRaw));
+
+  const illum =
+    typeof input.illuminationStrength === 'number'
+      ? Math.max(0, Math.min(100, input.illuminationStrength))
+      : overall;
+  const deconv =
+    typeof input.deconvolutionStrength === 'number'
+      ? Math.max(0, Math.min(100, input.deconvolutionStrength))
+      : overall;
+  const shock =
+    typeof input.shockFilterStrength === 'number'
+      ? Math.max(0, Math.min(100, input.shockFilterStrength))
+      : overall;
+  const noiseGate =
+    'noiseGateThreshold' in input && typeof input.noiseGateThreshold === 'number'
+      ? Math.max(1, Math.min(30, input.noiseGateThreshold))
+      : 7;
+
+  return {
+    overallStrength: overall,
+    illuminationStrength: illum,
+    deconvolutionStrength: deconv,
+    shockFilterStrength: shock,
+    noiseGateThreshold: noiseGate,
+  };
+}
+
+/**
+ * Fast O(W * H) separable 1D monotone-deque sliding-window maximum (morphological dilation).
+ * Estimates the true local bright paper reflectance envelope even across sharp directional
+ * hand/phone shadow borders where a single box blur leaves dark halo bands.
+ */
+export function computeMorphologicalMaxEnvelope(
+  gray: Uint8Array,
   width: number,
   height: number,
-  deblurStrength: number
-): void {
-  const s = Math.max(0, Math.min(100, deblurStrength)) / 100;
-  if (s <= 0.02 || width < 6 || height < 6) return;
+  radius: number
+): Uint8Array {
+  const r = Math.max(2, Math.min(24, radius));
+  const horiz = new Uint8Array(width * height);
+  const out = new Uint8Array(width * height);
+  const dqIdx = new Int32Array(Math.max(width, height));
 
-  // Stage 1: Local Illumination Division (35x35 window -> radius 17) when strength > 30
-  if (s > 0.30) {
-    const gray = imageDataToGrayscale(out, width, height);
-    const integral = buildIntegralImage(gray, width, height);
-    const stage1Weight = Math.min(0.65, (s - 0.30) * 0.9);
-    const rIllum = Math.min(17, Math.max(4, Math.floor(Math.min(width, height) * 0.15)));
-
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const idx = (y * width + x) * 4;
-        const localBg = Math.max(64, getBoxMean(integral, width, height, x, y, rIllum));
-        const normGain = 1 + (Math.min(1.45, 245 / localBg) - 1) * stage1Weight;
-        out[idx] = clampByte(out[idx] * normGain);
-        out[idx + 1] = clampByte(out[idx + 1] * normGain);
-        out[idx + 2] = clampByte(out[idx + 2] * normGain);
+  // Horizontal sliding max
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let head = 0;
+    let tail = 0;
+    for (let x = 0; x < width + r; x++) {
+      if (x < width) {
+        const val = gray[row + x];
+        while (tail > head && gray[row + dqIdx[tail - 1]] <= val) tail--;
+        dqIdx[tail++] = x;
+      }
+      const outX = x - r;
+      if (outX >= 0) {
+        while (head < tail && dqIdx[head] < outX - r) head++;
+        horiz[row + outX] = gray[row + dqIdx[head]];
       }
     }
   }
 
-  // Stage 2: Dual-Scale Deconvolution (fine sigma1=0.9px, alpha1=1.85*s + wide sigma2=2.4px, alpha2=1.15*s)
-  // with Noise-Floor Gate (tau_noise = 7)
+  // Vertical sliding max
+  for (let x = 0; x < width; x++) {
+    let head = 0;
+    let tail = 0;
+    for (let y = 0; y < height + r; y++) {
+      if (y < height) {
+        const val = horiz[y * width + x];
+        while (tail > head && horiz[dqIdx[tail - 1] * width + x] <= val) tail--;
+        dqIdx[tail++] = y;
+      }
+      const outY = y - r;
+      if (outY >= 0) {
+        while (head < tail && dqIdx[head] < outY - r) head++;
+        out[outY * width + x] = horiz[dqIdx[head] * width + x];
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Stage 1 of the 3-Stage De-Blur & Crispness Pipeline:
+ * Multi-Scale Morphological Envelope + O(1) Integral-Image Illumination Division.
+ * Blends a separable morphological paper-reflectance envelope (tracks sharp phone/hand shadow
+ * boundaries cleanly) with a 35x35 local box mean to eliminate uneven lighting and harsh shadows
+ * before deconvolution without washing out tables or colored highlights.
+ */
+export function applyStage1IlluminationDivision(
+  out: Uint8ClampedArray,
+  width: number,
+  height: number,
+  illuminationStrength: number,
+  windowRadius = 17
+): void {
+  const s = Math.max(0, Math.min(100, illuminationStrength)) / 100;
+  if (s <= 0.05 || width < 6 || height < 6) return;
+
+  const gray = imageDataToGrayscale(out, width, height);
+  const integral = buildIntegralImage(gray, width, height);
+  // Smoothly scale normalization weight across 0..100 strength (up to 0.94 for harsh phone shadows)
+  const stage1Weight = s <= 0.3 ? s * 0.45 : Math.min(0.94, 0.135 + (s - 0.3) * 1.15);
+  const rIllum = Math.min(
+    windowRadius,
+    Math.max(4, Math.floor(Math.min(width, height) * 0.15))
+  );
+  const rMorph = Math.max(3, Math.min(13, Math.round(rIllum * 0.65)));
+  const morphBg = computeMorphologicalMaxEnvelope(gray, width, height, rMorph);
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = (row + x) * 4;
+      const boxBg = getBoxMean(integral, width, height, x, y, rIllum);
+      const localBg = Math.max(58, morphBg[row + x] * 0.72 + boxBg * 0.28);
+      const normGain = 1 + (Math.max(1, Math.min(2.65, 248 / localBg)) - 1) * stage1Weight;
+      out[idx] = clampByte(out[idx] * normGain);
+      out[idx + 1] = clampByte(out[idx + 1] * normGain);
+      out[idx + 2] = clampByte(out[idx + 2] * normGain);
+    }
+  }
+}
+
+/**
+ * Stage 2 of the 3-Stage De-Blur & Crispness Pipeline:
+ * Dual-Scale Wiener / Unsharp Deconvolution (fine kernel sigma1=0.9px, alpha1=1.85*s +
+ * wide defocus kernel sigma2=2.4px, alpha2=1.15*s) protected by a luminance noise-floor gate
+ * (default tau_noise = 7) so flat paper sensor grain is never amplified.
+ */
+export function applyStage2DualScaleDeconvolution(
+  out: Uint8ClampedArray,
+  width: number,
+  height: number,
+  deconvolutionStrength: number,
+  noiseGateThreshold = 7
+): void {
+  const s = Math.max(0, Math.min(100, deconvolutionStrength)) / 100;
+  if (s <= 0.02 || width < 6 || height < 6) return;
+
   const stage2Src = new Uint8ClampedArray(out);
   const alpha1 = 1.85 * s;
   const alpha2 = 1.15 * s;
-  const tauNoise = 7;
+  const tauNoise = Math.max(1, noiseGateThreshold);
+  const halfGate = tauNoise * 0.5;
   const rowStride = width * 4;
 
   for (let y = 2; y < height - 2; y++) {
@@ -610,54 +936,106 @@ export function applyThreeStageDeblur(
 
         const absFine = Math.abs(dFine);
         const absWide = Math.abs(dWide);
-        const gateFine = absFine <= tauNoise ? Math.max(0, (absFine - 3.5) / tauNoise) : 1;
-        const gateWide = absWide <= tauNoise ? Math.max(0, (absWide - 3.5) / tauNoise) : 1;
+        const gateFine = absFine <= tauNoise ? Math.max(0, (absFine - halfGate) / tauNoise) : 1;
+        const gateWide = absWide <= tauNoise ? Math.max(0, (absWide - halfGate) / tauNoise) : 1;
 
         const restored = center + dFine * gateFine * alpha1 + dWide * gateWide * alpha2;
         out[idx + c] = clampByte(restored);
       }
     }
   }
+}
 
-  // Stage 3: Morphological Shock-Filter Ink Contraction (kappa = 0.42 * s, contrast sigmoid gamma = 1.55)
-  if (s >= 0.20) {
-    const stage3Src = new Uint8ClampedArray(out);
-    const baseKappa = 0.42 * s;
-    for (let y = 1; y < height - 1; y++) {
-      for (let x = 1; x < width - 1; x++) {
-        const idx = (y * width + x) * 4;
-        const up = idx - rowStride;
-        const dn = idx + rowStride;
-        const lt = idx - 4;
-        const rt = idx + 4;
+/**
+ * Stage 3 of the 3-Stage De-Blur & Crispness Pipeline:
+ * Morphological Shock-Filter Ink Contraction (kappa = 0.42 * s, contrast sigmoid gamma = 1.55).
+ * Drives blurred gray transition pixels toward local morphological extrema (erosion/dilation
+ * inflection shock) to reconstruct razor-sharp ink edges from out-of-focus glyph halos.
+ */
+export function applyStage3ShockFilterInkRestoration(
+  out: Uint8ClampedArray,
+  width: number,
+  height: number,
+  shockFilterStrength: number
+): void {
+  const s = Math.max(0, Math.min(100, shockFilterStrength)) / 100;
+  if (s <= 0.05 || width < 6 || height < 6) return;
 
-        for (let c = 0; c < 3; c++) {
-          const v0 = stage3Src[idx + c];
-          const vUp = stage3Src[up + c];
-          const vDn = stage3Src[dn + c];
-          const vLt = stage3Src[lt + c];
-          const vRt = stage3Src[rt + c];
+  const stage3Src = new Uint8ClampedArray(out);
+  const baseKappa = 0.42 * s;
+  const rowStride = width * 4;
 
-          const minV = Math.min(v0, vUp, vDn, vLt, vRt);
-          const maxV = Math.max(v0, vUp, vDn, vLt, vRt);
-          const span = maxV - minV;
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = (y * width + x) * 4;
+      const up = idx - rowStride;
+      const dn = idx + rowStride;
+      const lt = idx - 4;
+      const rt = idx + 4;
 
-          if (span > 12) {
-            const mid = (maxV + minV) * 0.5;
-            const target = v0 < mid ? minV : maxV;
-            const edgeFactor = Math.min(1, (span - 12) / 48);
-            const shocked = v0 + (target - v0) * baseKappa * edgeFactor;
-            // Apply subtle S-curve ink contrast boost (gamma = 1.55 weighted by s)
-            const norm = shocked / 255;
-            const sCurve =
-              norm < 0.5
-                ? 0.5 * Math.pow(2 * norm, 1 + 0.55 * s * edgeFactor)
-                : 1 - 0.5 * Math.pow(2 * (1 - norm), 1 + 0.55 * s * edgeFactor);
-            out[idx + c] = clampByte(sCurve * 255);
-          }
+      for (let c = 0; c < 3; c++) {
+        const v0 = stage3Src[idx + c];
+        const vUp = stage3Src[up + c];
+        const vDn = stage3Src[dn + c];
+        const vLt = stage3Src[lt + c];
+        const vRt = stage3Src[rt + c];
+
+        const minV = Math.min(v0, vUp, vDn, vLt, vRt);
+        const maxV = Math.max(v0, vUp, vDn, vLt, vRt);
+        const span = maxV - minV;
+
+        if (span > 12) {
+          const mid = (maxV + minV) * 0.5;
+          const target = v0 < mid ? minV : maxV;
+          const edgeFactor = Math.min(1, (span - 12) / 48);
+          const shocked = v0 + (target - v0) * baseKappa * edgeFactor;
+          // Apply subtle S-curve ink contrast boost (gamma = 1.55 weighted by s)
+          const norm = shocked / 255;
+          const sCurve =
+            norm < 0.5
+              ? 0.5 * Math.pow(2 * norm, 1 + 0.55 * s * edgeFactor)
+              : 1 - 0.5 * Math.pow(2 * (1 - norm), 1 + 0.55 * s * edgeFactor);
+          out[idx + c] = clampByte(sCurve * 255);
         }
       }
     }
+  }
+}
+
+/**
+ * 3-Stage Extreme De-Blur & Razor-Sharp Ink Restoration Pipeline:
+ * Executes Stage 1 (Illumination Division), Stage 2 (Dual-Scale Deconvolution),
+ * and Stage 3 (Shock-Filter Ink Restoration) with either a unified strength (0..100)
+ * or custom per-stage strength parameters (`DeblurStageConfig`).
+ */
+export function applyThreeStageDeblur(
+  out: Uint8ClampedArray,
+  width: number,
+  height: number,
+  strengthOrConfig: number | DeblurStageConfig
+): void {
+  if (width < 6 || height < 6) return;
+  const resolved = resolveDeblurStageStrengths(strengthOrConfig);
+
+  // Stage 1: O(1) Integral-Image Illumination Division
+  if (resolved.illuminationStrength > 20) {
+    applyStage1IlluminationDivision(out, width, height, resolved.illuminationStrength);
+  }
+
+  // Stage 2: Dual-Scale Wiener / Unsharp Deconvolution with Noise-Floor Gate
+  if (resolved.deconvolutionStrength > 2) {
+    applyStage2DualScaleDeconvolution(
+      out,
+      width,
+      height,
+      resolved.deconvolutionStrength,
+      resolved.noiseGateThreshold
+    );
+  }
+
+  // Stage 3: Morphological Shock-Filter Ink Restoration
+  if (resolved.shockFilterStrength >= 15) {
+    applyStage3ShockFilterInkRestoration(out, width, height, resolved.shockFilterStrength);
   }
 }
 
@@ -724,6 +1102,8 @@ function makeWarpCacheKey(
   originalDataUrl: string,
   quad: QuadPoints,
   edgeCurves: QuadPoints | undefined,
+  spineStretch: number,
+  spineSide: SpineSide,
   rotation: 0 | 90 | 180 | 270,
   maxDim: number
 ): string {
@@ -733,7 +1113,7 @@ function makeWarpCacheKey(
   const tail = originalDataUrl.slice(Math.max(0, len - 48));
   const qStr = quad.map((p) => `${p.x.toFixed(4)},${p.y.toFixed(4)}`).join(';');
   const cStr = edgeCurves ? edgeCurves.map((p) => `${p.x.toFixed(4)},${p.y.toFixed(4)}`).join(';') : 'straight';
-  return `${len}:${head}:${mid}:${tail}|${qStr}|${cStr}|${rotation}|${maxDim}`;
+  return `${len}:${head}:${mid}:${tail}|${qStr}|${cStr}|s${spineStretch}:${spineSide}|${rotation}|${maxDim}`;
 }
 
 /**
@@ -759,22 +1139,35 @@ export async function processPageNonDestructive(
   options: {
     quad?: QuadPoints;
     edgeCurves?: QuadPoints;
+    spineStretch?: number;
+    spineSide?: SpineSide;
     rotation?: 0 | 90 | 180 | 270;
     filter?: FilterPreset;
     adjustments?: ImageAdjustments;
     maxDim?: number;
     tier?: 'proxy' | 'full';
+    jobKey?: string;
   }
 ): Promise<{ dataUrl: string; width: number; height: number }> {
   const quad = options.quad ?? IDENTITY_QUAD;
   const edgeCurves = options.edgeCurves;
+  const spineStretch = options.spineStretch ?? 0;
+  const spineSide = options.spineSide ?? 'left';
   const rotation = options.rotation ?? 0;
   const filter = options.filter ?? 'original';
   const adjustments = options.adjustments ?? DEFAULT_ADJUSTMENTS;
   const maxDim =
     options.maxDim ?? (options.tier === 'full' ? FULL_RES_MAX_DIM : PROXY_MAX_DIM);
 
-  const cacheKey = makeWarpCacheKey(originalDataUrl, quad, edgeCurves, rotation, maxDim);
+  const cacheKey = makeWarpCacheKey(
+    originalDataUrl,
+    quad,
+    edgeCurves,
+    spineStretch,
+    spineSide,
+    rotation,
+    maxDim
+  );
   let cachedBase = warpedBaseCache.get(cacheKey);
 
   let workingCanvas: HTMLCanvasElement;
@@ -786,8 +1179,17 @@ export async function processPageNonDestructive(
     adjustments.contrast !== 0 ||
     adjustments.saturation !== 0 ||
     adjustments.sharpness !== DEFAULT_ADJUSTMENTS.sharpness ||
+    Math.abs(adjustments.deskewAngle ?? 0) >= 0.05 ||
+    (adjustments.glareReduction ?? 0) > 2 ||
+    (adjustments.fingerRemoval ?? 0) > 2 ||
+    (adjustments.moireRemoval ?? 0) > 2 ||
+    (adjustments.bleedThroughSuppression ?? 0) > 2 ||
+    (adjustments.creaseFlattening ?? 0) > 2 ||
     (adjustments.deblurStrength ?? DEFAULT_ADJUSTMENTS.deblurStrength ?? 25) !==
-      (DEFAULT_ADJUSTMENTS.deblurStrength ?? 25);
+      (DEFAULT_ADJUSTMENTS.deblurStrength ?? 25) ||
+    adjustments.illuminationStrength !== undefined ||
+    adjustments.deconvolutionStrength !== undefined ||
+    adjustments.shockFilterStrength !== undefined;
 
   if (cachedBase) {
     workingCanvas = document.createElement('canvas');
@@ -802,7 +1204,12 @@ export async function processPageNonDestructive(
       );
       if (hasNonDefaultAdjustments) {
         const { applyFilterOffMainThread } = await import('./filterWorkerPool');
-        const processed = await applyFilterOffMainThread(baseImageData, filter, adjustments);
+        const processed = await applyFilterOffMainThread(
+          baseImageData,
+          filter,
+          adjustments,
+          options.jobKey
+        );
         ctx.putImageData(processed, 0, 0);
       } else {
         ctx.putImageData(baseImageData, 0, 0);
@@ -810,29 +1217,166 @@ export async function processPageNonDestructive(
     }
   } else {
     const img = await loadImageElement(originalDataUrl);
-    const warped = warpPerspectiveCanvas(img, quad, maxDim, edgeCurves);
-    workingCanvas = rotateCanvas(warped, rotation);
-    ctx = workingCanvas.getContext('2d', { willReadFrequently: true });
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+    const isCurved = hasCurvedEdges(quad, edgeCurves, spineStretch);
+    const isIdentity =
+      !isCurved &&
+      Math.abs(quad[0].x) < 0.005 &&
+      Math.abs(quad[0].y) < 0.005 &&
+      Math.abs(quad[1].x - 1) < 0.005 &&
+      Math.abs(quad[1].y) < 0.005 &&
+      Math.abs(quad[2].x - 1) < 0.005 &&
+      Math.abs(quad[2].y - 1) < 0.005 &&
+      Math.abs(quad[3].x) < 0.005 &&
+      Math.abs(quad[3].y - 1) < 0.005;
 
-    if (ctx) {
-      const rawImageData = ctx.getImageData(0, 0, workingCanvas.width, workingCanvas.height);
+    let rawImageData: ImageData | null = null;
+    let finalW = 0;
+    let finalH = 0;
+
+    if (!isIdentity && typeof Worker !== 'undefined') {
+      const { width: outW, height: outH } = computeOutputDimensions(quad, srcW, srcH, maxDim);
+      const readScale = Math.min(1, 2000 / Math.max(srcW, srcH));
+      const rw = Math.max(1, Math.round(srcW * readScale));
+      const rh = Math.max(1, Math.round(srcH * readScale));
+      const srcCanvas = document.createElement('canvas');
+      srcCanvas.width = rw;
+      srcCanvas.height = rh;
+      const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+      if (srcCtx) {
+        srcCtx.drawImage(img, 0, 0, rw, rh);
+        const srcImgData = srcCtx.getImageData(0, 0, rw, rh);
+        srcCanvas.width = 0;
+        srcCanvas.height = 0;
+
+        const { warpPerspectiveOffMainThread } = await import('./filterWorkerPool');
+        rawImageData = await warpPerspectiveOffMainThread(
+          srcImgData,
+          quad,
+          outW,
+          outH,
+          rotation,
+          edgeCurves,
+          spineStretch,
+          spineSide,
+          options.jobKey
+        );
+        finalW = rawImageData.width;
+        finalH = rawImageData.height;
+      }
+    }
+
+    if (rawImageData) {
+      workingCanvas = document.createElement('canvas');
+      workingCanvas.width = finalW;
+      workingCanvas.height = finalH;
+      ctx = workingCanvas.getContext('2d', { willReadFrequently: true });
+    } else {
+      const warped = warpPerspectiveCanvas(img, quad, maxDim, edgeCurves, spineStretch, spineSide);
+      workingCanvas = rotateCanvas(warped, rotation);
+      if (warped !== workingCanvas) {
+        warped.width = 0;
+        warped.height = 0;
+      }
+      ctx = workingCanvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        rawImageData = ctx.getImageData(0, 0, workingCanvas.width, workingCanvas.height);
+      }
+    }
+
+    if (ctx && rawImageData) {
       warpedBaseCache.set(cacheKey, {
-        width: workingCanvas.width,
-        height: workingCanvas.height,
+        width: rawImageData.width,
+        height: rawImageData.height,
         pixels: new Uint8ClampedArray(rawImageData.data),
       });
 
       if (hasNonDefaultAdjustments) {
         const { applyFilterOffMainThread } = await import('./filterWorkerPool');
-        const processed = await applyFilterOffMainThread(rawImageData, filter, adjustments);
+        const processed = await applyFilterOffMainThread(
+          rawImageData,
+          filter,
+          adjustments,
+          options.jobKey
+        );
         ctx.putImageData(processed, 0, 0);
+      } else {
+        ctx.putImageData(rawImageData, 0, 0);
       }
     }
   }
 
   // Use PNG for high-clarity B&W text or high-quality JPEG (0.92) to avoid repeated artifacts
+  const outWidth = workingCanvas.width;
+  const outHeight = workingCanvas.height;
   const mime = filter === 'bw' ? 'image/png' : 'image/jpeg';
   const dataUrl = workingCanvas.toDataURL(mime, 0.92);
-  return { dataUrl, width: workingCanvas.width, height: workingCanvas.height };
+  // Immediately release canvas RAM after serialization
+  workingCanvas.width = 0;
+  workingCanvas.height = 0;
+  return { dataUrl, width: outWidth, height: outHeight };
+}
+
+/**
+ * Direct callable trigger for `DocumentEditorView` to run the 3-stage 'De-Blur & Crispness'
+ * restoration pipeline with custom per-stage or overall strength parameters.
+ */
+export async function runThreeStageDeblurOnPage(
+  originalDataUrl: string,
+  options: {
+    quad?: QuadPoints;
+    edgeCurves?: QuadPoints;
+    spineStretch?: number;
+    spineSide?: SpineSide;
+    rotation?: 0 | 90 | 180 | 270;
+    filter?: FilterPreset;
+    baseAdjustments?: ImageAdjustments;
+    stageConfig: DeblurStageConfig;
+    tier?: 'proxy' | 'full';
+  }
+): Promise<{
+  dataUrl: string;
+  width: number;
+  height: number;
+  appliedAdjustments: ImageAdjustments;
+}> {
+  const resolved = resolveDeblurStageStrengths(options.stageConfig);
+  const baseAdj = options.baseAdjustments ?? DEFAULT_ADJUSTMENTS;
+  const isUniform =
+    resolved.illuminationStrength === resolved.overallStrength &&
+    resolved.deconvolutionStrength === resolved.overallStrength &&
+    resolved.shockFilterStrength === resolved.overallStrength;
+
+  const appliedAdjustments: ImageAdjustments = {
+    ...baseAdj,
+    deblurStrength: resolved.overallStrength,
+    illuminationStrength: resolved.illuminationStrength,
+    deconvolutionStrength: resolved.deconvolutionStrength,
+    shockFilterStrength: resolved.shockFilterStrength,
+    deblurPreset: !isUniform
+      ? 'custom'
+      : resolved.overallStrength >= 85
+        ? 'ultra_ink'
+        : resolved.overallStrength >= 50
+          ? 'hd_deblur'
+          : 'standard',
+  };
+
+  const result = await processPageNonDestructive(originalDataUrl, {
+    quad: options.quad,
+    edgeCurves: options.edgeCurves,
+    spineStretch: options.spineStretch,
+    spineSide: options.spineSide,
+    rotation: options.rotation,
+    filter: options.filter,
+    adjustments: appliedAdjustments,
+    tier: options.tier ?? 'proxy',
+  });
+
+  return {
+    ...result,
+    appliedAdjustments,
+  };
 }
 

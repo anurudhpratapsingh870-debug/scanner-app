@@ -82,15 +82,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
   ];
 
   return (
-    <div className="space-y-8 pb-28 lg:pb-12">
+    <div className="space-y-6 pb-20 lg:pb-10">
       {/* Luminous Crimson-to-Amber Signature Hero Panel */}
-      <section className="nova-ember-hero relative overflow-hidden rounded-[28px] p-6 sm:p-8 lg:p-10 text-white shadow-xl shadow-[#861108]/15">
+      <section className="nova-ember-hero relative overflow-hidden rounded-[26px] p-5 sm:p-6 lg:p-8 text-white shadow-xl shadow-[#861108]/15">
         {/* Subtle Editorial Curve Line inspired by reference graphic */}
         <svg
           aria-hidden="true"
           viewBox="0 0 800 180"
           preserveAspectRatio="none"
-          className="pointer-events-none absolute inset-x-0 bottom-0 w-full h-36 opacity-25"
+          className="pointer-events-none absolute inset-x-0 bottom-0 w-full h-32 opacity-25"
         >
           <path
             d="M0 135 L95 110 L175 128 L270 86 L360 94 L465 52 L575 74 L690 36 L800 18 L800 180 L0 180 Z"
@@ -104,18 +104,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
           />
         </svg>
 
-        <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-          <div className="lg:col-span-7 space-y-5">
+        <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+          <div className="lg:col-span-7 space-y-4">
             <div className="text-xs font-medium text-white/80 tracking-wide">
               Document Capture Studio · {activeDocs.length} active files · {totalPages} pages
             </div>
 
-            <h1 className="font-display text-3xl sm:text-4xl lg:text-[42px] font-semibold leading-[1.12] tracking-[-0.015em] text-white">
+            <h1 className="font-display text-3xl sm:text-4xl lg:text-[38px] font-semibold leading-[1.1] tracking-[-0.015em] text-white">
               Modern Tools for Crisp Paper Scans
             </h1>
 
-            <p className="text-sm sm:text-base text-white/85 max-w-xl leading-relaxed">
-              Live perspective rectification, 11 OpenCV-grade filters, searchable OCR PDF layers, and AES-256 encrypted local vault storage.
+            <p className="text-sm sm:text-[15px] text-white/85 max-w-xl leading-relaxed">
+              8-node curved paper dewarping, 3-stage de-blur ink restoration, interactive Live Text OCR, and AES-256 encrypted local vault storage.
             </p>
 
             {/* Primary White & Translucent Glass Actions matching reference */}
@@ -135,16 +135,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 className="min-h-[48px] inline-flex items-center gap-2 px-5 py-3 rounded-full bg-white/18 hover:bg-white/25 backdrop-blur-md text-white text-sm font-medium border border-white/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Upload className="w-4 h-4" />
-                Import Photos
+                Import Photos / PDF
               </button>
 
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/*,application/pdf"
                 multiple
                 className="hidden"
-                aria-label="Import document images from device"
+                aria-label="Import document images or PDF files from device"
                 onChange={(e) => {
                   if (e.target.files && e.target.files.length > 0) {
                     onImportFiles(e.target.files);
@@ -156,13 +156,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
 
           {/* Right Frosted Scan Mode Glass Grid */}
-          <div className="lg:col-span-5 grid grid-cols-2 gap-3">
+          <div className="lg:col-span-5 grid grid-cols-2 gap-2.5">
             {scanModes.map((mode) => (
               <button
                 key={mode.id}
                 type="button"
                 onClick={() => onOpenScanner(mode.id)}
-                className="group min-h-[84px] text-left p-4 rounded-2xl bg-black/22 hover:bg-black/32 backdrop-blur-md border border-white/15 transition-all cursor-pointer flex flex-col justify-between"
+                className="group min-h-[74px] text-left p-3.5 rounded-2xl bg-black/22 hover:bg-black/32 backdrop-blur-md border border-white/15 transition-all cursor-pointer flex flex-col justify-between"
               >
                 <div className="flex items-center justify-between text-white">
                   <span className="font-display text-sm font-semibold">{mode.label}</span>
@@ -176,8 +176,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       </section>
 
       {/* Bento Summary Tiles (Clean #F5F5F7 / White tactile geometry from reference) */}
-      <section aria-label="Workspace storage and quota summary" className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="p-5 rounded-[22px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07]">
+      <section aria-label="Workspace storage and quota summary" className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="p-4 rounded-[20px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07]">
           <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
             <span>Active Documents</span>
             <FileText className="w-4 h-4 text-zinc-400" />
@@ -193,18 +193,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         </div>
 
-        <div className="p-5 rounded-[22px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07]">
+        <div className="p-4 rounded-[20px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07]">
           <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
             <span>Local Storage</span>
             <Layers className="w-4 h-4 text-zinc-400" />
           </div>
-          <div className="mt-3 font-display text-3xl font-semibold tabular-nums text-[#111114] dark:text-white">
+          <div className="mt-2 font-display text-3xl font-semibold tabular-nums text-[#111114] dark:text-white">
             {sizeMain}
             <span className="text-zinc-400 dark:text-zinc-500 text-lg font-medium ml-1">
               {sizeUnit}
             </span>
           </div>
-          <div className="mt-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+          <div className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
             IndexedDB offline library
           </div>
         </div>
@@ -212,17 +212,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
         <button
           type="button"
           onClick={() => onNavigateTab('documents')}
-          className="text-left p-5 rounded-[22px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07] hover:border-[#C83E14]/40 transition-colors cursor-pointer"
+          className="text-left p-4 rounded-[20px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07] hover:border-[#C83E14]/40 transition-colors cursor-pointer"
         >
           <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
             <span>Secure Vault</span>
             <Lock className="w-4 h-4 text-zinc-400" />
           </div>
-          <div className="mt-3 font-display text-3xl font-semibold tabular-nums text-[#111114] dark:text-white">
+          <div className="mt-2 font-display text-3xl font-semibold tabular-nums text-[#111114] dark:text-white">
             {vaultCount}
             <span className="text-zinc-400 dark:text-zinc-500 text-lg font-medium ml-1.5">locked</span>
           </div>
-          <div className="mt-1.5 text-xs text-[#C83E14] dark:text-[#F28C38] font-medium">
+          <div className="mt-1 text-xs text-[#C83E14] dark:text-[#F28C38] font-medium">
             {settings.vaultConfigured ? 'AES-256-GCM active' : 'Set up vault PIN'}
           </div>
         </button>
@@ -230,16 +230,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
         <button
           type="button"
           onClick={() => onNavigateTab('profile')}
-          className="text-left p-5 rounded-[22px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07] hover:border-[#C83E14]/40 transition-colors cursor-pointer"
+          className="text-left p-4 rounded-[20px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07] hover:border-[#C83E14]/40 transition-colors cursor-pointer"
         >
           <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
             <span>Plan & Native Code</span>
             <ChevronRight className="w-4 h-4 text-zinc-400" />
           </div>
-          <div className="mt-3 font-display text-xl sm:text-2xl font-semibold text-[#111114] dark:text-white">
+          <div className="mt-2 font-display text-xl sm:text-2xl font-semibold text-[#111114] dark:text-white">
             {settings.subscriptionTier === 'premium' ? 'Nova Scan Pro' : 'Standard Free'}
           </div>
-          <div className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
+          <div className="mt-1.5 text-xs text-zinc-500 dark:text-zinc-400">
             Android Kotlin source ready
           </div>
         </button>
@@ -267,12 +267,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 key={tool.id}
                 type="button"
                 onClick={() => onNavigateTab('tools', tool.id)}
-                className="group text-left p-4 rounded-[20px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07] hover:border-[#C83E14]/40 transition-colors cursor-pointer"
+                className="group text-left p-3.5 rounded-[18px] bg-white dark:bg-[#171414] border border-black/[0.05] dark:border-white/[0.07] hover:border-[#C83E14]/40 transition-colors cursor-pointer"
               >
-                <div className="w-9 h-9 rounded-full bg-[#F4F4F6] dark:bg-[#231F1F] text-[#111114] dark:text-zinc-100 group-hover:bg-[#0B0B0D] group-hover:text-white dark:group-hover:bg-[#E0531E] flex items-center justify-center transition-colors">
+                <div className="w-8 h-8 rounded-full bg-[#F4F4F6] dark:bg-[#231F1F] text-[#111114] dark:text-zinc-100 group-hover:bg-[#0B0B0D] group-hover:text-white dark:group-hover:bg-[#E0531E] flex items-center justify-center transition-colors">
                   <Icon className="w-4 h-4" />
                 </div>
-                <div className="mt-3.5 font-display text-sm font-semibold text-[#111114] dark:text-white truncate">
+                <div className="mt-2.5 font-display text-sm font-semibold text-[#111114] dark:text-white truncate">
                   {tool.label}
                 </div>
                 <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 truncate">
@@ -317,7 +317,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {recentDocs.map((doc) => {
-              const cover = doc.pages[0]?.processedDataUrl || doc.pages[0]?.originalDataUrl;
+              const cover =
+                doc.thumbnailDataUrl || doc.pages[0]?.processedDataUrl || doc.pages[0]?.originalDataUrl;
               return (
                 <div
                   key={doc.id}
@@ -333,6 +334,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       <img
                         src={cover}
                         alt={`Preview of ${doc.title}`}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover object-top group-hover:scale-[1.02] transition-transform duration-200"
                       />
                     ) : (

@@ -15,6 +15,7 @@ import {
   Volume2,
   VolumeX,
   Wand2,
+  WifiOff,
 } from 'lucide-react';
 import type {
   DocumentRecord,
@@ -39,11 +40,14 @@ interface OcrStudioPanelProps {
   activePage: ScanPage;
   activeIndex: number;
   ocrLoading: boolean;
+  offlineOcrLoading?: boolean;
+  offlineOcrProgress?: string | null;
   ocrError: string | null;
   liveTextOverlayEnabled: boolean;
   selectedBlockId: string | null;
   onToggleLiveTextOverlay: () => void;
   onSelectBlock: (blockId: string | null) => void;
+  onRunOfflineOcr?: () => void;
   onRunCloudOcr: () => void;
   onOcrTextChange: (newText: string) => void;
   onSelectPageIndex: (idx: number) => void;
@@ -66,11 +70,14 @@ export const OcrStudioPanel: React.FC<OcrStudioPanelProps> = ({
   doc,
   activePage,
   ocrLoading,
+  offlineOcrLoading = false,
+  offlineOcrProgress = null,
   ocrError,
   liveTextOverlayEnabled,
   selectedBlockId,
   onToggleLiveTextOverlay,
   onSelectBlock,
+  onRunOfflineOcr,
   onRunCloudOcr,
   onOcrTextChange,
   onSelectPageIndex,
@@ -250,14 +257,28 @@ export const OcrStudioPanel: React.FC<OcrStudioPanelProps> = ({
 
         {/* Primary OCR Actions Row */}
         <div className="flex flex-wrap items-center gap-1.5">
+          {onRunOfflineOcr && (
+            <button
+              type="button"
+              data-testid="run-offline-ocr-btn"
+              disabled={ocrLoading || offlineOcrLoading}
+              onClick={onRunOfflineOcr}
+              title="Run 100% on-device Tesseract OCR completely offline without Cloud AI"
+              className="flex-1 min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/[0.12] dark:border-white/[0.16] bg-white dark:bg-[#1F1A1A] hover:border-[#C83E14] disabled:opacity-60 text-neutral-900 dark:text-neutral-100 text-xs font-semibold whitespace-nowrap cursor-pointer"
+            >
+              <WifiOff className="w-3.5 h-3.5 text-[#C83E14] dark:text-[#F49342]" />
+              {offlineOcrLoading ? offlineOcrProgress || 'Offline OCR…' : 'Offline OCR'}
+            </button>
+          )}
+
           <button
             type="button"
-            disabled={ocrLoading}
+            disabled={ocrLoading || offlineOcrLoading}
             onClick={onRunCloudOcr}
             className="flex-1 min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B0B0D] dark:bg-[#E0531E] hover:bg-neutral-800 dark:hover:bg-[#C83E14] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            {ocrLoading ? 'Running Vision OCR…' : 'Run AI OCR & Classify'}
+            {ocrLoading ? 'Running Vision OCR…' : 'AI OCR & Classify'}
           </button>
 
           <button

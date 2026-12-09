@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Download, FileCheck2, Lock, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { CheckCircle2, Download, FileCheck2, Lock, Loader2, X } from 'lucide-react';
 import type {
   DocumentRecord,
   PdfExportOptions,
@@ -8,7 +8,13 @@ import type {
   UserSettings,
   WatermarkConfig,
 } from '../types/document';
-import { buildPdfFromDocument, triggerFileDownload } from '../pdf/pdfEngine';
+import {
+  buildPdfFromDocument,
+  estimatePdfExportPreview,
+  isTallContinuousDocument,
+  triggerFileDownload,
+  type PdfLivePreviewEstimate,
+} from '../pdf/pdfEngine';
 import { checkEntitlement } from '../entitlements/entitlementManager';
 import { formatBytes } from '../storage/documentDb';
 
@@ -29,9 +35,11 @@ export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
   const canHighQuality = checkEntitlement(settings.subscriptionTier, 'high_quality_pdf', settings.usage).allowed;
   const canWatermark = checkEntitlement(settings.subscriptionTier, 'custom_watermark', settings.usage).allowed;
 
+  const isTallRoll = isTallContinuousDocument(doc);
   const [quality, setQuality] = useState<PdfQualityPreset>(canHighQuality ? 'high' : 'balanced');
   const [customQuality, setCustomQuality] = useState(0.82);
-  const [pageSize, setPageSize] = useState<PdfPageSize>('A4');
+  const [targetMaxBytes, setTargetMaxBytes] = useState<number>(0);
+  const [pageSize, setPageSize] = useState<PdfPageSize>(isTallRoll ? 'auto' : 'A4');
   const [searchableOcrLayer, setSearchableOcrLayer] = useState(canSearchable);
   const [includePageNumbers, setIncludePageNumbers] = useState(true);
   const [flattenAnnotations, setFlattenAnnotations] = useState(true);
@@ -45,6 +53,85 @@ export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
   const [exporting, setExporting] = useState(false);
   const [exportResult, setExportResult] = useState<{ bytes: number; filename: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Live compressed size & Page-1 legibility preview state (debounced + sequence-guarded)
+  const [livePreview, setLivePreview] = useState<PdfLivePreviewEstimate | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(true);
+  const previewSeqRef = useRef(0);
+  const firstPreviewRunRef = useRef(true);
+
+  useEffect(() => {
+    const seq = ++previewSeqRef.current;
+    setPreviewBusy(true);
+    const delayMs = firstPreviewRunRef.current ? 0 : 180;
+    firstPreviewRunRef.current = false;
+
+    const timer = window.setTimeout(() => {
+      const watermark: WatermarkConfig | undefined =
+        watermarkEnabled && canWatermark
+          ? {
+              enabled: true,
+              text: watermarkText,
+              opacity: watermarkOpacity,
+              rotation: 35,
+              fontSize: 40,
+              color: '#475569',
+            }
+          : undefined;
+
+      const options: PdfExportOptions = {
+        quality,
+        customQuality,
+        targetMaxBytes: targetMaxBytes > 0 ? targetMaxBytes : undefined,
+        smartMonochrome: true,
+        pageSize,
+        searchableOcrLayer: searchableOcrLayer && canSearchable,
+        includePageNumbers,
+        headerText,
+        footerText,
+        watermark,
+        flattenAnnotations,
+        author,
+        title: doc.title,
+        subject: doc.docType,
+      };
+
+      void estimatePdfExportPreview(doc, options)
+        .then((est) => {
+          if (seq !== previewSeqRef.current) return;
+          setLivePreview(est);
+        })
+        .catch(() => {
+          // Non-fatal: keep previous preview if transient
+        })
+        .finally(() => {
+          if (seq === previewSeqRef.current) {
+            setPreviewBusy(false);
+          }
+        });
+    }, delayMs);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    doc,
+    quality,
+    customQuality,
+    targetMaxBytes,
+    pageSize,
+    searchableOcrLayer,
+    canSearchable,
+    includePageNumbers,
+    flattenAnnotations,
+    headerText,
+    footerText,
+    watermarkEnabled,
+    canWatermark,
+    watermarkText,
+    watermarkOpacity,
+    author,
+  ]);
 
   const handleExport = async () => {
     setExporting(true);
@@ -64,6 +151,8 @@ export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
       const options: PdfExportOptions = {
         quality,
         customQuality,
+        targetMaxBytes: targetMaxBytes > 0 ? targetMaxBytes : undefined,
+        smartMonochrome: true,
         pageSize,
         searchableOcrLayer: searchableOcrLayer && canSearchable,
         includePageNumbers,
@@ -114,6 +203,81 @@ export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
         </div>
 
         <div className="p-6 overflow-y-auto space-y-5">
+          {/* Live Compressed Size & Page-1 Legibility Preview */}
+          <div
+            data-testid="export-live-preview"
+            className="rounded-2xl border border-black/[0.06] dark:border-white/[0.08] bg-[#F7F7F9] dark:bg-white/[0.03] p-3.5 flex items-center gap-4"
+          >
+            <div className="w-[64px] h-[84px] rounded-xl border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-black/40 overflow-hidden shrink-0 flex items-center justify-center">
+              {livePreview?.pageOnePreviewDataUrl ? (
+                <img
+                  src={livePreview.pageOnePreviewDataUrl}
+                  alt="Compressed page 1 preview"
+                  className="w-full h-full object-cover object-top"
+                />
+              ) : (
+                <Loader2 className="w-4 h-4 animate-spin text-neutral-400" />
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+                  Live Output Estimate
+                </span>
+                {previewBusy ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    Updating…
+                  </span>
+                ) : (
+                  <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-300">
+                    {livePreview?.pageOneFormat === 'png' ? '1-Bit Monochrome' : 'Optimized JPEG'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-baseline gap-2 flex-wrap">
+                <span
+                  data-testid="export-live-size-value"
+                  className="font-display text-xl font-semibold font-mono tabular-nums text-neutral-950 dark:text-white"
+                >
+                  {livePreview ? formatBytes(livePreview.estimatedBytes) : '—'}
+                </span>
+                {livePreview && !livePreview.exact && (
+                  <span className="text-[11px] text-neutral-500 dark:text-neutral-400">est.</span>
+                )}
+                {livePreview && livePreview.pageOneDimensions.width > 0 && (
+                  <span className="text-[11px] font-mono tabular-nums text-neutral-500 dark:text-neutral-400">
+                    · {livePreview.pageOneDimensions.width}×{livePreview.pageOneDimensions.height}px
+                  </span>
+                )}
+              </div>
+
+              <div className="text-[11px] text-neutral-600 dark:text-neutral-400 flex items-center gap-1.5 flex-wrap">
+                {targetMaxBytes > 0 && livePreview ? (
+                  <span
+                    className={`inline-flex items-center gap-1 font-medium ${
+                      livePreview.fitsTargetCap
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-400'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    {livePreview.fitsTargetCap
+                      ? `Fits within ${formatBytes(targetMaxBytes)} limit`
+                      : `Closest fit above ${formatBytes(targetMaxBytes)}`}
+                  </span>
+                ) : (
+                  <span>
+                    Page 1 compressed legibility preview · {doc.pages.length}{' '}
+                    {doc.pages.length === 1 ? 'page' : 'pages'}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* Compression Quality */}
           <div className="space-y-2">
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
@@ -162,20 +326,65 @@ export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
                 </span>
               </div>
             )}
+
+            {/* Target File Size Cap for Email / Government Portals */}
+            <div className="pt-2 space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  Target File Size Limit (Smart Monochrome + Auto-Fit)
+                </span>
+                <span className="font-mono text-[11px] text-slate-500">
+                  {targetMaxBytes === 0 ? 'No limit' : `≤ ${formatBytes(targetMaxBytes)}`}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {[
+                  { bytes: 0, label: 'No Limit' },
+                  { bytes: 500 * 1024, label: '< 500 KB' },
+                  { bytes: 1024 * 1024, label: '< 1 MB' },
+                  { bytes: 2 * 1024 * 1024, label: '< 2 MB' },
+                ].map((cap) => (
+                  <button
+                    key={cap.bytes}
+                    type="button"
+                    data-testid={`pdf-target-cap-${cap.bytes}`}
+                    onClick={() => setTargetMaxBytes(cap.bytes)}
+                    className={`px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                      targetMaxBytes === cap.bytes
+                        ? 'border-[#C83E14] bg-[#C83E14]/10 text-[#9C250B] dark:text-[#F49342]'
+                        : 'border-black/[0.08] dark:border-white/[0.1] text-neutral-600 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    {cap.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
           {/* Page Size */}
           <div className="space-y-2">
-            <label htmlFor="pdf-page-size" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-              Page Size
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="pdf-page-size" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Page Size
+              </label>
+              {isTallRoll && pageSize === 'auto' && (
+                <span
+                  data-testid="export-continuous-roll-notice"
+                  className="text-[11px] font-medium text-[#C83E14] dark:text-[#F49342]"
+                >
+                  Continuous Roll auto-selected for tall receipt
+                </span>
+              )}
+            </div>
             <select
               id="pdf-page-size"
+              data-testid="pdf-page-size-select"
               value={pageSize}
               onChange={(e) => setPageSize(e.target.value as PdfPageSize)}
               className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100"
             >
-              <option value="auto">Auto (Match Scanned Aspect Ratio)</option>
+              <option value="auto">Auto / Continuous Roll (Best for Long Receipts)</option>
               <option value="A4">A4 (210 × 297 mm)</option>
               <option value="A3">A3 (297 × 420 mm)</option>
               <option value="Letter">US Letter (8.5 × 11 in)</option>

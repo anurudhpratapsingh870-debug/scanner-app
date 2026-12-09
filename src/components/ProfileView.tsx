@@ -1,9 +1,42 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Code2, Download, Moon, Shield, Sun, WifiOff } from 'lucide-react';
-import type { DocumentRecord, FilterPreset, SubscriptionTier, UserSettings } from '../types/document';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Archive,
+  Check,
+  Code2,
+  Database,
+  Download,
+  Moon,
+  Shield,
+  Sparkles,
+  Sun,
+  Trash2,
+  Upload,
+  WifiOff,
+} from 'lucide-react';
+import type {
+  DocumentRecord,
+  FilterPreset,
+  SignatureAsset,
+  SubscriptionTier,
+  UserSettings,
+  VaultEntry,
+} from '../types/document';
 import { FILTER_PRESETS } from '../vision/imageProcessor';
 import { TIER_CONFIGS } from '../entitlements/entitlementManager';
-import { formatBytes } from '../storage/documentDb';
+import {
+  cleanupOrphanPageBlobs,
+  formatBytes,
+  getStorageQuotaHealth,
+  loadSignatures,
+  loadVaultEntries,
+  requestPersistentStorage,
+  type StorageQuotaHealth,
+} from '../storage/documentDb';
+import {
+  exportLibraryBackupZip,
+  parseLibraryBackupZip,
+  restoreLibraryFromBackup,
+} from '../storage/libraryBackup';
 import { triggerFileDownload } from '../pdf/pdfEngine';
 
 interface ProfileViewProps {
@@ -11,6 +44,13 @@ interface ProfileViewProps {
   documents: DocumentRecord[];
   vaultCount: number;
   onUpdateSettings: (patch: Partial<UserSettings>) => void;
+  onRestoreLibrary: (restored: {
+    documents: DocumentRecord[];
+    settings: UserSettings;
+    signatures: SignatureAsset[];
+    vaultEntries: VaultEntry[];
+  }) => void;
+  onEmptyTrash?: () => Promise<void> | void;
 }
 
 interface AndroidFileEntry {
@@ -23,14 +63,66 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   documents,
   vaultCount,
   onUpdateSettings,
+  onRestoreLibrary,
+  onEmptyTrash,
 }) => {
   const totalBytes = documents.reduce((sum, d) => sum + d.sizeBytes, 0);
+  const trashedCount = documents.filter((d) => d.trashed).length;
   const activeTier = TIER_CONFIGS[settings.subscriptionTier];
 
   const [androidFiles, setAndroidFiles] = useState<AndroidFileEntry[]>([]);
   const [selectedAndroidPath, setSelectedAndroidPath] = useState<string>('');
   const [androidFileCode, setAndroidFileCode] = useState<string>('');
   const [loadingCode, setLoadingCode] = useState(false);
+
+  // Full Offline Library Backup & Restore (.novascan.zip) state
+  const backupInputRef = useRef<HTMLInputElement>(null);
+  const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMessage, setBackupMessage] = useState<string | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+
+  // Local Storage & Health state
+  const [storageHealth, setStorageHealth] = useState<StorageQuotaHealth | null>(null);
+  const [cleaningOrphans, setCleaningOrphans] = useState(false);
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
+
+  const refreshStorageHealth = async () => {
+    const health = await getStorageQuotaHealth();
+    setStorageHealth(health);
+  };
+
+  useEffect(() => {
+    void refreshStorageHealth();
+  }, [documents.length, vaultCount]);
+
+  const handleCleanOrphanBlobs = async () => {
+    setCleaningOrphans(true);
+    setStorageNotice(null);
+    try {
+      const res = await cleanupOrphanPageBlobs();
+      await refreshStorageHealth();
+      setStorageNotice(
+        res.removedCount > 0
+          ? `Cleaned ${res.removedCount} orphan ${res.removedCount === 1 ? 'blob' : 'blobs'} (${formatBytes(res.freedBytes)} reclaimed).`
+          : 'Storage is clean — 0 orphan blobs found.'
+      );
+    } catch {
+      setStorageNotice('Unable to inspect local storage blobs in this browser context.');
+    } finally {
+      setCleaningOrphans(false);
+    }
+  };
+
+  const handleRequestPersistence = async () => {
+    const granted = await requestPersistentStorage();
+    await refreshStorageHealth();
+    setStorageNotice(
+      granted
+        ? 'Persistent local storage granted — browser will protect your scans from auto-eviction.'
+        : 'Browser kept standard storage mode (install as PWA or bookmark to enable persistence).'
+    );
+  };
 
   useEffect(() => {
     fetch('/api/android/files')
@@ -79,6 +171,59 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       })),
     };
     triggerFileDownload(JSON.stringify(backup, null, 2), 'NovaScan_Library_Export.json', 'application/json');
+  };
+
+  const handleExportFullBackup = async () => {
+    setBackupBusy(true);
+    setBackupError(null);
+    setBackupMessage('Packing documents, pages, signatures, and settings…');
+    try {
+      const [signatures, vaultEntries] = await Promise.all([loadSignatures(), loadVaultEntries()]);
+      const result = await exportLibraryBackupZip({
+        documents,
+        settings,
+        signatures,
+        vaultEntries,
+        onProgress: (msg) => setBackupMessage(msg),
+      });
+      const stamp = new Date().toISOString().slice(0, 10);
+      const filename = `NovaScan_Backup_${stamp}.novascan.zip`;
+      triggerFileDownload(result.zipBytes, filename, 'application/zip');
+      setBackupMessage(
+        `Saved ${filename} (${result.docCount} docs, ${result.pageCount} pages, ${formatBytes(result.zipBytes.byteLength)})`
+      );
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Could not build full library backup.');
+      setBackupMessage(null);
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreBackupFile = async (file: File) => {
+    setBackupBusy(true);
+    setBackupError(null);
+    setBackupMessage(`Validating ${file.name}…`);
+    try {
+      const zipBytes = new Uint8Array(await file.arrayBuffer());
+      const parsed = await parseLibraryBackupZip(zipBytes);
+      setBackupMessage(`Restoring ${parsed.documents.length} documents (${restoreMode} mode)…`);
+      const result = await restoreLibraryFromBackup(parsed, restoreMode);
+      onRestoreLibrary({
+        documents: result.documents,
+        settings: result.settings,
+        signatures: result.signatures,
+        vaultEntries: result.vaultEntries,
+      });
+      setBackupMessage(
+        `Restored ${parsed.documents.length} ${parsed.documents.length === 1 ? 'document' : 'documents'} (${restoreMode === 'replace' ? 'Replace' : 'Merge'} mode). Library now has ${result.documents.length} documents.`
+      );
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Invalid or corrupt .novascan.zip backup archive.');
+      setBackupMessage(null);
+    } finally {
+      setBackupBusy(false);
+    }
   };
 
   const featureRows: { label: string; free: string; pro: string }[] = [
@@ -281,23 +426,202 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             />
           </label>
 
-          <div className="py-3.5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="text-sm font-medium text-[#111114] dark:text-white">
-                Local IndexedDB Storage
+          {/* Local Storage & Health Diagnostics */}
+          <div className="py-4 space-y-3" data-testid="storage-health-card">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-0.5">
+                <div className="text-sm font-medium text-[#111114] dark:text-white flex items-center gap-1.5">
+                  <Database className="w-4 h-4 text-[#C83E14] dark:text-[#F28C38]" />
+                  Local Storage &amp; Health
+                </div>
+                <div className="text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+                  {documents.length} documents · {vaultCount} encrypted vault items · {formatBytes(totalBytes)} indexed
+                </div>
               </div>
-              <div className="text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
-                {documents.length} documents · {vaultCount} encrypted vault items · {formatBytes(totalBytes)} used
+              <button
+                type="button"
+                onClick={handleExportMetadataBackup}
+                className="min-h-[38px] px-4 py-2 rounded-full border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-[#F4F4F6] dark:hover:bg-white/[0.05] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export Metadata JSON
+              </button>
+            </div>
+
+            {storageHealth?.supported && (
+              <div className="p-3.5 rounded-2xl border border-black/[0.06] dark:border-white/[0.08] bg-[#F7F7F9] dark:bg-white/[0.03] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-mono tabular-nums font-semibold text-[#111114] dark:text-white">
+                    {formatBytes(storageHealth.usageBytes)} / {formatBytes(storageHealth.quotaBytes)} browser quota (
+                    {storageHealth.percentUsed < 0.1
+                      ? '<0.1'
+                      : storageHealth.percentUsed.toFixed(1)}
+                    %)
+                  </span>
+                  <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    {storageHealth.persisted ? 'Persistent storage active' : 'Standard browser storage'}
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-black/[0.07] dark:bg-white/[0.1] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      storageHealth.warningLevel === 'critical'
+                        ? 'bg-red-600'
+                        : storageHealth.warningLevel === 'high'
+                        ? 'bg-amber-500'
+                        : 'bg-[#0B0B0D] dark:bg-[#E0531E]'
+                    }`}
+                    style={{ width: `${Math.max(2, Math.min(100, storageHealth.percentUsed))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="clean-orphans-btn"
+                disabled={cleaningOrphans}
+                onClick={() => void handleCleanOrphanBlobs()}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-full border border-black/[0.1] dark:border-white/[0.14] bg-white dark:bg-[#1F1B1B] hover:bg-[#F4F4F6] dark:hover:bg-white/[0.06] disabled:opacity-55 text-xs font-semibold text-[#111114] dark:text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#C83E14] dark:text-[#F28C38]" />
+                {cleaningOrphans ? 'Scanning Blobs…' : 'Clean Orphan Blobs'}
+              </button>
+
+              {storageHealth?.supported && !storageHealth.persisted && (
+                <button
+                  type="button"
+                  onClick={() => void handleRequestPersistence()}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-full border border-black/[0.1] dark:border-white/[0.14] bg-white dark:bg-[#1F1B1B] hover:bg-[#F4F4F6] dark:hover:bg-white/[0.06] text-xs font-semibold text-zinc-700 dark:text-zinc-200 whitespace-nowrap cursor-pointer"
+                >
+                  Protect Local Storage
+                </button>
+              )}
+
+              {trashedCount > 0 && onEmptyTrash && (
+                <button
+                  type="button"
+                  data-testid="empty-trash-btn"
+                  onClick={async () => {
+                    await onEmptyTrash();
+                    await refreshStorageHealth();
+                    setStorageNotice(`Emptied ${trashedCount} trashed ${trashedCount === 1 ? 'document' : 'documents'}.`);
+                  }}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-full border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 hover:bg-red-100 dark:hover:bg-red-950/50 text-xs font-semibold text-red-700 dark:text-red-300 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Empty Trash ({trashedCount})
+                </button>
+              )}
+            </div>
+
+            {storageNotice && (
+              <div
+                data-testid="storage-health-notice"
+                className="text-xs font-medium text-emerald-700 dark:text-emerald-400"
+              >
+                {storageNotice}
+              </div>
+            )}
+          </div>
+
+          {/* Full Offline Library Backup & Restore (.novascan.zip) */}
+          <div className="py-4 space-y-3" data-testid="full-library-backup-section">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-sm font-medium text-[#111114] dark:text-white flex items-center gap-1.5">
+                  <Archive className="w-4 h-4 text-[#C83E14] dark:text-[#F28C38]" />
+                  Full Offline Library Backup &amp; Restore (.novascan.zip)
+                </div>
+                <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Archives all high-resolution pages, OCR layers, custom color tags, signatures, and encrypted vault entries into one portable ZIP.
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1 p-1 rounded-full bg-[#F4F4F6] dark:bg-[#231F1F]">
+                <button
+                  type="button"
+                  data-testid="restore-mode-merge"
+                  onClick={() => setRestoreMode('merge')}
+                  className={`px-3 py-1 rounded-full text-[11px] font-semibold cursor-pointer ${
+                    restoreMode === 'merge'
+                      ? 'bg-[#0B0B0D] dark:bg-[#E0531E] text-white'
+                      : 'text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  Merge on Restore
+                </button>
+                <button
+                  type="button"
+                  data-testid="restore-mode-replace"
+                  onClick={() => setRestoreMode('replace')}
+                  className={`px-3 py-1 rounded-full text-[11px] font-semibold cursor-pointer ${
+                    restoreMode === 'replace'
+                      ? 'bg-[#0B0B0D] dark:bg-[#E0531E] text-white'
+                      : 'text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  Replace Library
+                </button>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={handleExportMetadataBackup}
-              className="min-h-[38px] px-4 py-2 rounded-full border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-[#F4F4F6] dark:hover:bg-white/[0.05] inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export Library JSON
-            </button>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                data-testid="export-full-backup-btn"
+                disabled={backupBusy}
+                onClick={() => void handleExportFullBackup()}
+                className="min-h-[40px] px-4 py-2 rounded-full bg-[#0B0B0D] dark:bg-[#E0531E] hover:bg-neutral-800 dark:hover:bg-[#C83E14] disabled:opacity-55 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export Full Backup (.novascan.zip)
+              </button>
+
+              <button
+                type="button"
+                data-testid="restore-backup-btn"
+                disabled={backupBusy}
+                onClick={() => backupInputRef.current?.click()}
+                className="min-h-[40px] px-4 py-2 rounded-full border border-black/[0.1] dark:border-white/[0.14] bg-white dark:bg-[#1F1B1B] hover:bg-[#F4F4F6] dark:hover:bg-white/[0.06] disabled:opacity-55 text-xs font-semibold text-[#111114] dark:text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Restore Backup Archive
+              </button>
+
+              <input
+                ref={backupInputRef}
+                type="file"
+                accept=".zip,.novascan.zip,application/zip"
+                className="hidden"
+                aria-label="Select a .novascan.zip library backup archive"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    void handleRestoreBackupFile(file);
+                    e.target.value = '';
+                  }
+                }}
+              />
+            </div>
+
+            {backupMessage && (
+              <div
+                data-testid="backup-status-message"
+                className="text-xs font-medium text-emerald-700 dark:text-emerald-400"
+              >
+                {backupMessage}
+              </div>
+            )}
+            {backupError && (
+              <div
+                data-testid="backup-error-message"
+                className="text-xs font-medium text-red-600 dark:text-red-400"
+              >
+                {backupError}
+              </div>
+            )}
           </div>
 
           <div className="py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-500 dark:text-zinc-400">
